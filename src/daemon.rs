@@ -467,6 +467,8 @@ impl Daemon {
     /// A periodic tick re-evaluates the cache even when no measurement
     /// arrives, so the daemon stops advertising itself as synchronized once
     /// its sources are gone (holdover).
+    /// Run the selection loop (see [`selection_loop`]) with this daemon's
+    /// channels and configuration.
     async fn run_selection_loop(
         &mut self,
         server_state: Arc<RwLock<ServerState>>,
@@ -474,173 +476,219 @@ impl Daemon {
         daemon_status: Arc<RwLock<DaemonStatus>>,
         ready: Arc<AtomicBool>,
     ) {
-        let configured_sources =
-            self.config.ntp.sources.len() + usize::from(self.config.ptp.enabled);
-        let mut sel = SelectionState::new(
-            self.config.clock.min_sources,
-            configured_sources,
-            Duration::from_secs(self.config.clock.initial_sync_wait_secs),
-        );
+        let params = SelectionParams {
+            min_sources: self.config.clock.min_sources,
+            configured_sources: self.config.ntp.sources.len()
+                + usize::from(self.config.ptp.enabled),
+            initial_sync_wait: Duration::from_secs(self.config.clock.initial_sync_wait_secs),
+            tick: SELECTION_TICK,
+            no_peer_holdover: NO_PEER_HOLDOVER,
+            metrics_enabled,
+        };
+        selection_loop(
+            params,
+            &mut self.measurement_rx,
+            self.step_rx.clone(),
+            &self.offset_tx,
+            self.shutdown_rx.clone(),
+            server_state,
+            daemon_status,
+            ready,
+        )
+        .await;
+    }
+}
 
-        let mut shutdown = self.shutdown_rx.clone();
-        let mut tick = tokio::time::interval(SELECTION_TICK);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+/// Tunables of the selection loop (constants in production, short in tests).
+struct SelectionParams {
+    min_sources: u32,
+    configured_sources: usize,
+    initial_sync_wait: Duration,
+    tick: Duration,
+    no_peer_holdover: Duration,
+    metrics_enabled: bool,
+}
 
-        loop {
-            let publish = tokio::select! {
-                Some(stamped) = self.measurement_rx.recv() => {
-                    let m = &stamped.measurement;
-                    debug!(
-                        "Measurement from {}: offset={:+.3}ms delay={:.3}ms jitter={:.3}ms stratum={}",
-                        m.id,
-                        m.offset.to_millis_f64(),
-                        m.delay.to_millis_f64(),
-                        m.jitter * 1000.0,
-                        m.stratum,
-                    );
-                    sel.first_measurement_at.get_or_insert_with(Instant::now);
-                    sel.cache.insert(m.id.to_string(), stamped);
-                    true
-                }
-                _ = tick.tick() => false,
-                result = shutdown.changed() => {
-                    if result.is_err() || *shutdown.borrow() {
-                        info!("Selection loop shutting down");
-                        break;
-                    }
-                    continue;
-                }
-            };
+/// The selection loop receives measurements from the source tasks, runs
+/// Marzullo's algorithm / source selection, and updates the server state.
+/// When a system offset is computed, it is sent to the clock discipline
+/// task.
+///
+/// A periodic tick re-evaluates the cache even when no measurement
+/// arrives, so the daemon stops advertising itself as synchronized once
+/// its sources are gone (holdover).
+#[allow(clippy::too_many_arguments)]
+async fn selection_loop(
+    params: SelectionParams,
+    measurement_rx: &mut mpsc::Receiver<StampedMeasurement>,
+    step_rx: watch::Receiver<StepLedger>,
+    offset_tx: &watch::Sender<Option<SelectedOffset>>,
+    mut shutdown: watch::Receiver<bool>,
+    server_state: Arc<RwLock<ServerState>>,
+    daemon_status: Arc<RwLock<DaemonStatus>>,
+    ready: Arc<AtomicBool>,
+) {
+    let mut sel = SelectionState::new(
+        params.min_sources,
+        params.configured_sources,
+        params.initial_sync_wait,
+    );
+    sel.no_peer_holdover = params.no_peer_holdover;
+    let metrics_enabled = params.metrics_enabled;
 
-            // Reconcile every cached measurement with the clock steps applied
-            // since it was taken, dropping expired / straddling ones.
-            let (measurements, ledger_sequence) = {
-                let ledger = self.step_rx.borrow();
-                (
-                    usable_measurements(&mut sel.cache, &ledger, Instant::now()),
-                    ledger.sequence(),
-                )
-            };
-            let result = select_sources(&measurements);
-            let peer = result
-                .system_peer
-                .as_ref()
-                .and_then(|id| measurements.iter().find(|m| m.id == *id));
+    let mut tick = tokio::time::interval(params.tick);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-            if metrics_enabled && publish {
-                instruments::record_selection_truechimers(result.truechimers.len());
-                instruments::record_selection_falsetickers(result.falsetickers.len());
-                instruments::record_clock_jitter(result.system_jitter);
+    loop {
+        let publish = tokio::select! {
+            Some(stamped) = measurement_rx.recv() => {
+                let m = &stamped.measurement;
+                debug!(
+                    "Measurement from {}: offset={:+.3}ms delay={:.3}ms jitter={:.3}ms stratum={}",
+                    m.id,
+                    m.offset.to_millis_f64(),
+                    m.delay.to_millis_f64(),
+                    m.jitter * 1000.0,
+                    m.stratum,
+                );
+                sel.first_measurement_at.get_or_insert_with(Instant::now);
+                sel.cache.insert(m.id.to_string(), stamped);
+                true
             }
+            _ = tick.tick() => false,
+            result = shutdown.changed() => {
+                if result.is_err() || *shutdown.borrow() {
+                    info!("Selection loop shutting down");
+                    break;
+                }
+                continue;
+            }
+        };
 
-            let now = Instant::now();
-            match peer {
-                Some(selected) => {
-                    sel.last_peer_at = Some(now);
-                    if publish {
-                        debug!(
-                            "Selection: system_offset={:+.3}ms truechimers={} falsetickers={} jitter={:.3}ms",
-                            result.system_offset.to_millis_f64(),
-                            result.truechimers.len(),
-                            result.falsetickers.len(),
-                            result.system_jitter * 1000.0,
-                        );
-                        if sel.initial_sync_allowed(result.truechimers.len(), now) {
-                            let leap = vote_leap(&measurements, &result.truechimers);
-                            let new_state =
-                                synced_server_state(selected, result.system_jitter, leap);
-                            let changed = {
-                                let mut state = server_state.write().await;
-                                let changed = state.stratum != new_state.stratum
-                                    || state.reference_id != new_state.reference_id
-                                    || state.leap_indicator != new_state.leap_indicator;
-                                *state = new_state;
-                                changed
-                            };
-                            if changed || sel.current_peer.as_ref() != Some(&selected.id) {
-                                info!(
-                                    "Synchronized to {} (stratum {}, offset {:+.3}ms, {} truechimers)",
-                                    selected.id,
-                                    new_state.stratum,
-                                    result.system_offset.to_millis_f64(),
-                                    result.truechimers.len(),
-                                );
-                            }
-                            sel.current_peer = Some(selected.id.clone());
-                            sel.published = true;
-                            if metrics_enabled {
-                                instruments::record_clock_stratum(new_state.stratum);
-                                instruments::record_clock_offset(
-                                    result.system_offset.to_seconds_f64(),
-                                );
-                            }
+        // Reconcile every cached measurement with the clock steps applied
+        // since it was taken, dropping expired / straddling ones.
+        let (measurements, ledger_sequence) = {
+            let ledger = step_rx.borrow();
+            (
+                usable_measurements(&mut sel.cache, &ledger, Instant::now()),
+                ledger.sequence(),
+            )
+        };
+        let result = select_sources(&measurements);
+        let peer = result
+            .system_peer
+            .as_ref()
+            .and_then(|id| measurements.iter().find(|m| m.id == *id));
 
-                            let _ = self.offset_tx.send(Some(SelectedOffset {
-                                offset: result.system_offset,
-                                ledger_sequence,
-                                leap,
-                            }));
+        if metrics_enabled && publish {
+            instruments::record_selection_truechimers(result.truechimers.len());
+            instruments::record_selection_falsetickers(result.falsetickers.len());
+            instruments::record_clock_jitter(result.system_jitter);
+        }
 
-                            if !ready.swap(true, Ordering::Relaxed) {
-                                info!("Daemon ready: source selection complete");
-                            }
-                        } else {
+        let now = Instant::now();
+        match peer {
+            Some(selected) => {
+                sel.last_peer_at = Some(now);
+                if publish {
+                    debug!(
+                        "Selection: system_offset={:+.3}ms truechimers={} falsetickers={} jitter={:.3}ms",
+                        result.system_offset.to_millis_f64(),
+                        result.truechimers.len(),
+                        result.falsetickers.len(),
+                        result.system_jitter * 1000.0,
+                    );
+                    if sel.initial_sync_allowed(result.truechimers.len(), now) {
+                        let leap = vote_leap(&measurements, &result.truechimers);
+                        let new_state = synced_server_state(selected, result.system_jitter, leap);
+                        let changed = {
+                            let mut state = server_state.write().await;
+                            let changed = state.stratum != new_state.stratum
+                                || state.reference_id != new_state.reference_id
+                                || state.leap_indicator != new_state.leap_indicator;
+                            *state = new_state;
+                            changed
+                        };
+                        if changed || sel.current_peer.as_ref() != Some(&selected.id) {
                             info!(
-                                "Waiting for {} agreeing sources before the first clock \
-                                 correction ({} so far)",
-                                sel.required_sources(),
+                                "Synchronized to {} (stratum {}, offset {:+.3}ms, {} truechimers)",
+                                selected.id,
+                                new_state.stratum,
+                                result.system_offset.to_millis_f64(),
                                 result.truechimers.len(),
                             );
                         }
-                    }
-                }
-                None => {
-                    if publish && !measurements.is_empty() {
-                        warn!(
-                            "No system peer selected ({} measurements, {} truechimers, {} rejected)",
-                            measurements.len(),
-                            result.truechimers.len(),
-                            result.falsetickers.len(),
-                        );
-                    }
-                    if sel.current_peer.is_some()
-                        && sel.holdover_expired(measurements.is_empty(), now)
-                    {
-                        warn!(
-                            "Lost all usable time sources; advertising unsynchronized \
-                             (stratum 16) to clients"
-                        );
-                        *server_state.write().await = ServerState::default();
-                        sel.current_peer = None;
-                        ready.store(false, Ordering::Relaxed);
+                        sel.current_peer = Some(selected.id.clone());
+                        sel.published = true;
                         if metrics_enabled {
-                            instruments::record_clock_stratum(16);
+                            instruments::record_clock_stratum(new_state.stratum);
+                            instruments::record_clock_offset(result.system_offset.to_seconds_f64());
                         }
+
+                        let _ = offset_tx.send(Some(SelectedOffset {
+                            offset: result.system_offset,
+                            ledger_sequence,
+                            leap,
+                        }));
+
+                        if !ready.swap(true, Ordering::Relaxed) {
+                            info!("Daemon ready: source selection complete");
+                        }
+                    } else {
+                        info!(
+                            "Waiting for {} agreeing sources before the first clock \
+                             correction ({} so far)",
+                            sel.required_sources(),
+                            result.truechimers.len(),
+                        );
                     }
                 }
             }
-
-            // Update management API status.
-            {
-                let state = *server_state.read().await;
-                let mut mgmt = daemon_status.write().await;
-                mgmt.clock.offset_ms = result.system_offset.to_millis_f64();
-                mgmt.clock.jitter_ms = result.system_jitter * 1000.0;
-                mgmt.clock.stratum = state.stratum;
-                mgmt.clock.synchronized = sel.current_peer.is_some();
-                mgmt.sources = measurements
-                    .iter()
-                    .map(|m| SourceStatus {
-                        id: m.id.to_string(),
-                        offset_ms: m.offset.to_millis_f64(),
-                        delay_ms: m.delay.to_millis_f64(),
-                        jitter_ms: m.jitter * 1000.0,
-                        stratum: m.stratum,
-                        reachable: result.truechimers.contains(&m.id),
-                        selected: result.system_peer.as_ref() == Some(&m.id),
-                    })
-                    .collect();
+            None => {
+                if publish && !measurements.is_empty() {
+                    warn!(
+                        "No system peer selected ({} measurements, {} truechimers, {} rejected)",
+                        measurements.len(),
+                        result.truechimers.len(),
+                        result.falsetickers.len(),
+                    );
+                }
+                if sel.current_peer.is_some() && sel.holdover_expired(measurements.is_empty(), now)
+                {
+                    warn!(
+                        "Lost all usable time sources; advertising unsynchronized \
+                         (stratum 16) to clients"
+                    );
+                    *server_state.write().await = ServerState::default();
+                    sel.current_peer = None;
+                    ready.store(false, Ordering::Relaxed);
+                    if metrics_enabled {
+                        instruments::record_clock_stratum(16);
+                    }
+                }
             }
+        }
+
+        // Update management API status.
+        {
+            let state = *server_state.read().await;
+            let mut mgmt = daemon_status.write().await;
+            mgmt.clock.offset_ms = result.system_offset.to_millis_f64();
+            mgmt.clock.jitter_ms = result.system_jitter * 1000.0;
+            mgmt.clock.stratum = state.stratum;
+            mgmt.clock.synchronized = sel.current_peer.is_some();
+            mgmt.sources = measurements
+                .iter()
+                .map(|m| SourceStatus {
+                    id: m.id.to_string(),
+                    offset_ms: m.offset.to_millis_f64(),
+                    delay_ms: m.delay.to_millis_f64(),
+                    jitter_ms: m.jitter * 1000.0,
+                    stratum: m.stratum,
+                    reachable: result.truechimers.contains(&m.id),
+                    selected: result.system_peer.as_ref() == Some(&m.id),
+                })
+                .collect();
         }
     }
 }
@@ -684,6 +732,8 @@ struct SelectionState {
     /// Current system peer while we advertise ourselves as synchronized.
     current_peer: Option<SourceId>,
     last_peer_at: Option<Instant>,
+    /// See [`NO_PEER_HOLDOVER`].
+    no_peer_holdover: Duration,
 }
 
 impl SelectionState {
@@ -697,6 +747,7 @@ impl SelectionState {
             published: false,
             current_peer: None,
             last_peer_at: None,
+            no_peer_holdover: NO_PEER_HOLDOVER,
         }
     }
 
@@ -731,7 +782,7 @@ impl SelectionState {
         cache_empty
             || self
                 .last_peer_at
-                .is_none_or(|t| now.saturating_duration_since(t) >= NO_PEER_HOLDOVER)
+                .is_none_or(|t| now.saturating_duration_since(t) >= self.no_peer_holdover)
     }
 }
 
@@ -860,6 +911,222 @@ fn bind_tcp_reuseaddr(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListen
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
+
+    // ── selection loop, driven through its real channels ────────────────
+
+    struct Loop {
+        tx: mpsc::Sender<StampedMeasurement>,
+        offset_rx: watch::Receiver<Option<SelectedOffset>>,
+        step_tx: watch::Sender<StepLedger>,
+        shutdown_tx: watch::Sender<bool>,
+        state: Arc<RwLock<ServerState>>,
+        status: Arc<RwLock<DaemonStatus>>,
+        ready: Arc<AtomicBool>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    fn spawn_loop(
+        min_sources: u32,
+        configured: usize,
+        initial_wait_ms: u64,
+        holdover_ms: u64,
+    ) -> Loop {
+        let (tx, mut rx) = mpsc::channel(64);
+        let (offset_tx, offset_rx) = watch::channel(None);
+        let (step_tx, step_rx) = watch::channel(StepLedger::new());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let state = Arc::new(RwLock::new(ServerState::default()));
+        let status = Arc::new(RwLock::new(DaemonStatus::new()));
+        let ready = Arc::new(AtomicBool::new(false));
+        let params = SelectionParams {
+            min_sources,
+            configured_sources: configured,
+            initial_sync_wait: Duration::from_millis(initial_wait_ms),
+            tick: Duration::from_millis(20),
+            no_peer_holdover: Duration::from_millis(holdover_ms),
+            metrics_enabled: false,
+        };
+        let task = {
+            let (state, status, ready) =
+                (Arc::clone(&state), Arc::clone(&status), Arc::clone(&ready));
+            tokio::spawn(async move {
+                selection_loop(
+                    params,
+                    &mut rx,
+                    step_rx,
+                    &offset_tx,
+                    shutdown_rx,
+                    state,
+                    status,
+                    ready,
+                )
+                .await;
+            })
+        };
+        Loop {
+            tx,
+            offset_rx,
+            step_tx,
+            shutdown_tx,
+            state,
+            status,
+            ready,
+            task,
+        }
+    }
+
+    impl Loop {
+        async fn send(&self, m: StampedMeasurement) {
+            self.tx.send(m).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        fn published(&self) -> Option<SelectedOffset> {
+            *self.offset_rx.borrow()
+        }
+        async fn stratum(&self) -> u8 {
+            self.state.read().await.stratum
+        }
+        fn is_ready(&self) -> bool {
+            self.ready.load(Ordering::Relaxed)
+        }
+        async fn stop(self) {
+            let _ = self.shutdown_tx.send(true);
+            tokio::time::timeout(Duration::from_secs(2), self.task)
+                .await
+                .expect("selection loop did not stop")
+                .unwrap();
+        }
+    }
+
+    fn fresh(n: u8, offset_ms: i64, valid_for: Duration) -> StampedMeasurement {
+        let mut m = ntp_measurement(n, offset_ms, Instant::now(), Duration::from_millis(1));
+        m.started_at = Instant::now();
+        m.finished_at = m.started_at;
+        m.valid_for = Some(valid_for);
+        m
+    }
+
+    const LONG: Duration = Duration::from_secs(600);
+
+    #[tokio::test]
+    async fn loop_gates_first_correction_until_sources_agree() {
+        let l = spawn_loop(2, 3, 60_000, 60_000);
+        l.send(fresh(1, 50, LONG)).await;
+        assert!(
+            l.published().is_none(),
+            "one source must not decide the first correction"
+        );
+        assert_eq!(l.stratum().await, 16);
+        assert!(!l.is_ready());
+
+        l.send(fresh(2, 51, LONG)).await;
+        let published = l.published().expect("published once two sources agree");
+        assert!((published.offset.to_millis_f64() - 50.5).abs() < 1.0);
+        assert_eq!(published.ledger_sequence, 0);
+        assert_eq!(l.stratum().await, 3);
+        assert!(l.is_ready());
+        {
+            let st = l.status.read().await;
+            assert!(st.clock.synchronized);
+            assert_eq!(st.clock.stratum, 3);
+            assert_eq!(st.sources.len(), 2);
+            assert_eq!(st.sources.iter().filter(|s| s.selected).count(), 1);
+        }
+        l.stop().await;
+    }
+
+    #[tokio::test]
+    async fn loop_proceeds_with_fewer_sources_after_initial_wait() {
+        let l = spawn_loop(2, 3, 100, 60_000);
+        l.send(fresh(1, 20, LONG)).await;
+        assert!(l.published().is_none());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        l.send(fresh(1, 20, LONG)).await;
+        assert!(
+            l.published().is_some(),
+            "lone survivor accepted after the wait"
+        );
+        l.stop().await;
+    }
+
+    #[tokio::test]
+    async fn loop_unsynchronizes_when_all_sources_expire() {
+        let l = spawn_loop(1, 1, 0, 60_000);
+        l.send(fresh(1, 5, Duration::from_millis(150))).await;
+        assert_eq!(l.stratum().await, 3);
+        assert!(l.is_ready());
+
+        // No more measurements: the periodic tick must notice the expiry.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let state = *l.state.read().await;
+        assert_eq!(state, ServerState::default(), "back to stratum 16 / LI=3");
+        assert!(!l.is_ready(), "/ready must go false in holdover");
+        assert!(!l.status.read().await.clock.synchronized);
+        l.stop().await;
+    }
+
+    #[tokio::test]
+    async fn loop_unsynchronizes_after_no_peer_holdover() {
+        let l = spawn_loop(1, 3, 0, 400);
+        l.send(fresh(1, 0, LONG)).await;
+        assert_eq!(l.stratum().await, 3);
+        // Two more sources that agree with nobody: no majority, no peer.
+        l.send(fresh(2, 500, LONG)).await;
+        l.send(fresh(3, -500, LONG)).await;
+        assert_eq!(
+            l.stratum().await,
+            3,
+            "within holdover the last state is kept"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(l.stratum().await, 16);
+        assert!(!l.is_ready());
+        l.stop().await;
+    }
+
+    #[tokio::test]
+    async fn loop_never_publishes_unfit_sources() {
+        let l = spawn_loop(1, 1, 0, 60_000);
+        let mut m = fresh(1, 5, LONG);
+        m.measurement.stratum = 16;
+        l.send(m).await;
+        let mut m = fresh(1, 5, LONG);
+        m.measurement.leap_indicator = LeapIndicator::AlarmUnsynchronized;
+        l.send(m).await;
+        assert!(l.published().is_none());
+        assert_eq!(l.stratum().await, 16);
+        assert!(!l.is_ready());
+        l.stop().await;
+    }
+
+    #[tokio::test]
+    async fn loop_publishes_majority_leap_and_current_ledger() {
+        let l = spawn_loop(1, 3, 0, 60_000);
+        let mut a = fresh(1, 1, LONG);
+        a.measurement.leap_indicator = LeapIndicator::LastMinute61Seconds;
+        l.send(a).await;
+        assert_eq!(
+            l.published().unwrap().leap,
+            LeapIndicator::LastMinute61Seconds
+        );
+
+        // A step recorded by the discipline task is reflected in the next
+        // published offset's ledger sequence.
+        let t = Instant::now();
+        l.step_tx
+            .send_modify(|ledger| ledger.record(t, t, NtpDuration::from_millis(1)));
+        let b = fresh(2, 1, LONG);
+        l.send(b).await;
+        let p = l.published().unwrap();
+        assert_eq!(p.ledger_sequence, 1);
+        // One of two truechimers announcing: no longer a majority.
+        assert_eq!(p.leap, LeapIndicator::NoWarning);
+        assert_eq!(
+            l.state.read().await.leap_indicator,
+            LeapIndicator::NoWarning
+        );
+        l.stop().await;
+    }
 
     #[test]
     fn leap_requires_majority() {
