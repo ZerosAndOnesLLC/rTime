@@ -54,7 +54,7 @@ anyhow = "1"
 # System
 libc = "0.2"
 socket2 = "0.6"
-nix = { version = "0.32", features = ["time", "net", "ioctl", "fs", "process"] }
+nix = { version = "0.32", features = ["time", "net", "ioctl", "fs", "process", "uio"] }
 
 # Crypto / TLS
 aes-siv = "0.8"
@@ -64,7 +64,7 @@ sha2 = "0.11"
 # HTTP / Metrics
 axum = "0.8"
 metrics = "0.24"
-metrics-exporter-prometheus = "0.18"
+metrics-exporter-prometheus = { version = "0.18", default-features = false }
 
 [package]
 name = "rtimed"

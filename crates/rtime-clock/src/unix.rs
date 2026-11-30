@@ -49,7 +49,7 @@ impl UnixClock {
         if crate::adjtime::ntp_adjtime(&mut tx).is_err() {
             return false;
         }
-        tx.0.modes = MOD_FREQUENCY as u32;
+        tx.0.modes = MOD_FREQUENCY;
         crate::adjtime::ntp_adjtime(&mut tx).is_ok()
     }
 
@@ -137,7 +137,7 @@ impl UnixClock {
         let freq = (ppm * 65536.0) as i64;
 
         let mut tx = Timex::new();
-        tx.0.modes = MOD_FREQUENCY as u32;
+        tx.0.modes = MOD_FREQUENCY;
         tx.0.freq = freq;
 
         crate::adjtime::ntp_adjtime(&mut tx).map_err(|err| {

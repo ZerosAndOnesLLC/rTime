@@ -117,6 +117,21 @@ All notable changes to this project are documented here. The format is based on
   persistent receive errors instead of spinning, and the hot-path packet
   counters use cached metric handles.
 
+- **Kernel receive timestamps.** The NTP server (T2), NTP client (T4) and
+  PTP event socket (Sync T2) now use kernel arrival timestamps
+  (`SO_TIMESTAMPNS` on Linux, `SO_TIMESTAMP` + `SO_TS_REALTIME` on FreeBSD)
+  read via `recvmsg`, instead of timestamps taken in userspace after the
+  task woke up, which included scheduler and socket-queue latency (tens of
+  microseconds idle, milliseconds under load). Userspace timestamps remain
+  the fallback. `TimestampedSocket` now actually returns kernel timestamps
+  in software mode.
+- `metrics-exporter-prometheus` is built without default features: the
+  unused push-gateway client and HTTP listener (and with them `hyper-rustls`,
+  `rustls` and `aws-lc-sys`) are gone from the dependency tree. This also
+  makes the workspace cross-check cleanly for FreeBSD.
+- FreeBSD-only clippy warnings fixed (`cargo clippy --target
+  x86_64-unknown-freebsd` is clean).
+
 ### Security
 
 - **NTS was advertised but never used by the daemon.** `nts = true` on a
@@ -143,6 +158,12 @@ All notable changes to this project are documented here. The format is based on
 - rtime-net: `udp::bind_udp` (UDP bind with kernel buffer sizes).
 - rtime-ptp: `delay::compute_e2e_corrected` and `correction_to_nanos`.
 - rtime-net: `interface::interface_ipv4`.
+
+### Changed (rtime-net)
+
+- `ReceivedPacket` no longer copies the datagram into a `Vec`: it carries
+  `len` (data stays in the caller's buffer) and `kernel_timestamp`.
+- New `udp::enable_rx_timestamps` and `udp::recv_from_timestamped`.
 
 ### Changed (rtime-nts)
 

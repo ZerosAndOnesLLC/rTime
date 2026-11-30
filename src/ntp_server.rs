@@ -166,10 +166,21 @@ pub async fn run_ntp_server(
             .with_context(|| format!("failed to bind NTP server socket on {listen_addr}"))?;
     let socket = UdpSocket::from_std(std_socket)
         .with_context(|| format!("failed to register NTP server socket on {listen_addr}"))?;
+    // Kernel receive timestamps (T2): exclude wakeup and queueing latency.
+    let kernel_ts = match rtime_net::udp::enable_rx_timestamps(&socket) {
+        Ok(enabled) => enabled,
+        Err(e) => {
+            warn!(
+                "Kernel receive timestamps unavailable ({}); using userspace timestamps",
+                e
+            );
+            false
+        }
+    };
 
     info!(
-        "NTP server listening on {} (rate_limit={}/s, burst={}, rcvbuf={}, sndbuf={})",
-        listen_addr, rate_limit, rate_burst, granted_recv, granted_send
+        "NTP server listening on {} (rate_limit={}/s, burst={}, rcvbuf={}, sndbuf={}, kernel_rx_timestamps={})",
+        listen_addr, rate_limit, rate_burst, granted_recv, granted_send, kernel_ts
     );
 
     let mut buf = [0u8; 512];
@@ -178,11 +189,14 @@ pub async fn run_ntp_server(
 
     loop {
         tokio::select! {
-            recv_result = socket.recv_from(&mut buf) => {
+            recv_result = rtime_net::udp::recv_from_timestamped(&socket, &mut buf) => {
                 match recv_result {
-                    Ok((len, client_addr)) => {
-                        // Record receive timestamp as early as possible.
-                        let receive_ts = NtpTimestamp::now();
+                    Ok(packet) => {
+                        let len = packet.len;
+                        let client_addr = packet.addr;
+                        // Kernel arrival time when available, else taken
+                        // right after the receive returned.
+                        let receive_ts = packet.recv_time;
 
                         // Record incoming packet metric.
                         if metrics_enabled {

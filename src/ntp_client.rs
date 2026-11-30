@@ -253,6 +253,10 @@ async fn connect_socket(addr: SocketAddr) -> Result<UdpSocket> {
         .connect(addr)
         .await
         .with_context(|| format!("failed to connect NTP client socket to {addr}"))?;
+    // Kernel receive timestamps (T4); userspace fallback if unavailable.
+    if let Err(e) = rtime_net::udp::enable_rx_timestamps(&socket) {
+        debug!("Kernel receive timestamps unavailable for {}: {}", addr, e);
+    }
     Ok(socket)
 }
 
@@ -712,16 +716,22 @@ async fn query_server(socket: &UdpSocket) -> std::result::Result<client::NtpResu
         .map_err(QueryError::Failed)?;
 
     loop {
-        let len = match tokio::time::timeout_at(deadline, socket.recv(&mut buf)).await {
+        let packet = match tokio::time::timeout_at(
+            deadline,
+            rtime_net::udp::recv_from_timestamped(socket, &mut buf),
+        )
+        .await
+        {
             Err(_) => return Err(QueryError::Failed(anyhow!("NTP response timeout"))),
             Ok(Err(e)) => {
                 return Err(QueryError::Failed(
                     anyhow::Error::new(e).context("failed to receive NTP response"),
                 ));
             }
-            Ok(Ok(len)) => len,
+            Ok(Ok(packet)) => packet,
         };
-        let t4 = NtpTimestamp::now();
+        let len = packet.len;
+        let t4 = packet.recv_time;
 
         if len < NTP_HEADER_SIZE {
             debug!("Ignoring short NTP datagram ({} bytes)", len);

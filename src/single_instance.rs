@@ -85,7 +85,11 @@ pub fn acquire_at(path: &Path) -> Result<InstanceLock, InstanceLockError> {
         })?;
 
     let flock = nix::libc::flock {
+        // F_WRLCK is c_int on Linux but already c_short on FreeBSD.
+        #[cfg(not(target_os = "freebsd"))]
         l_type: nix::libc::F_WRLCK as i16,
+        #[cfg(target_os = "freebsd")]
+        l_type: nix::libc::F_WRLCK,
         l_whence: nix::libc::SEEK_SET as i16,
         l_start: 0,
         l_len: 0,

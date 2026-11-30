@@ -561,6 +561,13 @@ pub async fn run_ptp_node(
     set_multicast_loopback(&event_socket, false)
         .context("failed to disable multicast loopback on event socket")?;
     set_multicast_ttl(&event_socket, 1).context("failed to set multicast TTL on event socket")?;
+    // Kernel receive timestamps for Sync arrival (T2).
+    if let Err(e) = rtime_net::udp::enable_rx_timestamps(&event_socket) {
+        warn!(
+            "PTP: kernel receive timestamps unavailable ({}); using userspace timestamps",
+            e
+        );
+    }
 
     info!(
         "PTP node: joined multicast group {}",
@@ -582,12 +589,12 @@ pub async fn run_ptp_node(
 
     loop {
         tokio::select! {
-            result = event_socket.recv_from(&mut event_buf) => {
-                // Timestamp first, before any bookkeeping.
-                let recv_time = current_ptp_timestamp();
+            result = rtime_net::udp::recv_from_timestamped(&event_socket, &mut event_buf) => {
                 let now = Instant::now();
                 match result {
-                    Ok((len, _from)) => {
+                    Ok(packet) => {
+                        let len = packet.len;
+                        let recv_time = ntp_to_ptp(packet.recv_time);
                         let data = &event_buf[..len];
                         let Some(class) = prefilter(data, slave.domain, &slave.our_port) else {
                             continue;
@@ -674,6 +681,15 @@ pub async fn run_ptp_node(
     }
 
     Ok(())
+}
+
+/// Convert a (UTC) NTP timestamp to a PtpTimestamp on the same timescale.
+fn ntp_to_ptp(ts: NtpTimestamp) -> PtpTimestamp {
+    let d = ts
+        .to_system_time()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    PtpTimestamp::new(d.as_secs(), d.subsec_nanos())
 }
 
 /// Get the current time as a PtpTimestamp (UTC, from the system clock).
