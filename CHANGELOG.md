@@ -4,6 +4,36 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **NTP client could lose a source for good after one late reply.** Each
+  poll read exactly one datagram, so a reply arriving after the 5 s timeout
+  was read (and rejected) by the next poll, putting every later poll one
+  reply behind. The client socket is now connected to the server, stale
+  datagrams are drained before each request, and mismatched replies are
+  discarded while waiting until the deadline.
+- The request cookie is now a random 64-bit value instead of the local clock
+  (unpredictable to off-path attackers, no clock leak per RFC 9109).
+- **IPv6 / dual-stack sources.** The client socket matches the address
+  family of the server, every resolved address is tried in turn, and bare
+  (`2001:db8::1`) and bracketed (`[2001:db8::1]:123`) IPv6 literals parse.
+- **DNS failures no longer abort the daemon.** Sources are resolved
+  asynchronously inside each client task with backoff (5 s to 5 min),
+  re-resolved after repeated failures and every 6 h.
+- **Polling now backs off and honours Kiss-o'-Death.** Failed attempts count
+  toward the initial burst, failures back off exponentially to `max_poll`,
+  KoD RATE lengthens the poll interval (at least 64 s), and KoD DENY/RSTR
+  suspends polling of that server for 6 h. The poll interval adapts between
+  `min_poll` and `max_poll` (previously `max_poll` was ignored).
+- Per-source jitter is reported in seconds, consistent with selection.
+
+### Changed (rtime-ntp)
+
+- `PollInterval::with_bounds` clamps exponents to `1..=17` (was `4..=17`);
+  new `set_exponent`, `min_exponent` and `max_exponent`.
+
 ## [0.16.0]
 
 ### Breaking (rtime-core)

@@ -168,13 +168,11 @@ impl Daemon {
         // Spawn NTP client tasks for each configured source.
         let mut client_handles = Vec::new();
         for source in &self.config.ntp.sources {
-            let addr = resolve_source_addr(&source.address)
-                .context(format!("failed to resolve NTP source: {}", source.address))?;
-
-            info!(
-                "Spawning NTP client for source: {} ({})",
-                source.address, addr
-            );
+            // Name resolution happens inside the client task (async, with
+            // retry and periodic re-resolution) so one unresolvable source at
+            // boot cannot take the whole daemon down.
+            info!("Spawning NTP client for source: {}", source.address);
+            let address = source.address.clone();
 
             let tx = self
                 .measurement_tx
@@ -193,7 +191,7 @@ impl Daemon {
 
             let handle = tokio::spawn(async move {
                 if let Err(e) = ntp_client::run_ntp_client(
-                    addr,
+                    address.clone(),
                     tx,
                     shutdown,
                     metrics_enabled,
@@ -202,7 +200,7 @@ impl Daemon {
                 )
                 .await
                 {
-                    error!("NTP client for {} exited with error: {}", addr, e);
+                    error!("NTP client for {} exited with error: {}", address, e);
                 }
             });
 
@@ -435,7 +433,7 @@ impl Daemon {
 
                     info!(
                         "Measurement from {}: offset={:+.3}ms delay={:.3}ms jitter={:.3}ms stratum={}",
-                        source_key, offset_ms, delay_ms, jitter, measurement.stratum,
+                        source_key, offset_ms, delay_ms, jitter * 1000.0, measurement.stratum,
                     );
 
                     latest_measurements.insert(source_key, stamped);
@@ -631,24 +629,6 @@ fn usable_measurements(
         }
     });
     usable
-}
-
-/// Resolve an NTP source address string to a SocketAddr.
-/// Supports "host:port" or just "host" (defaults to port 123).
-fn resolve_source_addr(address: &str) -> Result<SocketAddr> {
-    use std::net::ToSocketAddrs;
-
-    let addr_str = if address.contains(':') {
-        address.to_string()
-    } else {
-        format!("{}:123", address)
-    };
-
-    addr_str
-        .to_socket_addrs()
-        .context("failed to resolve address")?
-        .next()
-        .context("no addresses found")
 }
 
 /// Bind a TCP listener with `SO_REUSEADDR` so a restarted process can reclaim
