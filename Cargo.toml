@@ -124,3 +124,5 @@ hardware-timestamping = []
 
 [dev-dependencies]
 rtime-nts = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "test-util"] }
+serde_json = "1"

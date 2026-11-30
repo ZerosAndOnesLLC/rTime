@@ -127,3 +127,103 @@ async fn get_sources(State(status): State<Arc<RwLock<DaemonStatus>>>) -> Json<Ve
     let state = status.read().await;
     Json(state.sources.clone())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn serve(api_key: Option<&str>) -> (std::net::SocketAddr, Arc<RwLock<DaemonStatus>>) {
+        let status = Arc::new(RwLock::new(DaemonStatus::new()));
+        let router = management_router(Arc::clone(&status), api_key.map(str::to_string));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        (addr, status)
+    }
+
+    async fn get(addr: std::net::SocketAddr, path: &str, auth: Option<&str>) -> (u16, String) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let auth = auth
+            .map(|a| format!("Authorization: {a}\r\n"))
+            .unwrap_or_default();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: x\r\n{auth}Connection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        let status = resp[9..12].parse().unwrap();
+        let body = resp
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn status_and_sources_reflect_shared_state() {
+        let (addr, status) = serve(None).await;
+
+        let (code, body) = get(addr, "/api/v1/status", None).await;
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(v["clock"]["stratum"], 16);
+        assert_eq!(v["clock"]["synchronized"], false);
+        assert!(v["sources"].as_array().unwrap().is_empty());
+
+        {
+            let mut s = status.write().await;
+            s.clock.stratum = 2;
+            s.clock.synchronized = true;
+            s.sources.push(SourceStatus {
+                id: "NTP:192.0.2.1:123".into(),
+                offset_ms: 1.5,
+                delay_ms: 10.0,
+                jitter_ms: 0.2,
+                stratum: 1,
+                reachable: true,
+                selected: true,
+            });
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(&get(addr, "/api/v1/status", None).await.1).unwrap();
+        assert_eq!(v["clock"]["stratum"], 2);
+        assert_eq!(v["clock"]["synchronized"], true);
+
+        let (code, body) = get(addr, "/api/v1/sources", None).await;
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v[0]["id"], "NTP:192.0.2.1:123");
+        assert_eq!(v[0]["selected"], true);
+    }
+
+    #[tokio::test]
+    async fn api_key_is_enforced() {
+        let (addr, _) = serve(Some("s3cret-token")).await;
+        let path = "/api/v1/status";
+        assert_eq!(get(addr, path, None).await.0, 401);
+        assert_eq!(get(addr, path, Some("Bearer wrong-token!")).await.0, 401);
+        assert_eq!(
+            get(addr, path, Some("Bearer s3cret")).await.0,
+            401,
+            "prefix only"
+        );
+        assert_eq!(get(addr, path, Some("Bearer s3cret-token-x")).await.0, 401);
+        assert_eq!(get(addr, path, Some("Basic s3cret-token")).await.0, 401);
+        assert_eq!(get(addr, path, Some("s3cret-token")).await.0, 401);
+        assert_eq!(get(addr, path, Some("Bearer s3cret-token")).await.0, 200);
+        assert_eq!(
+            get(addr, "/api/v1/sources", Some("Bearer s3cret-token"))
+                .await
+                .0,
+            200
+        );
+    }
+
+    #[tokio::test]
+    async fn no_api_key_means_open_and_unknown_routes_404() {
+        let (addr, _) = serve(None).await;
+        assert_eq!(get(addr, "/api/v1/status", None).await.0, 200);
+        assert_eq!(get(addr, "/api/v1/nope", None).await.0, 404);
+    }
+}
