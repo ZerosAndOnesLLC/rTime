@@ -9,7 +9,7 @@ use tokio::sync::{RwLock, mpsc, watch};
 use tracing::{debug, error, info, warn};
 
 use rtime_clock::unix::UnixClock;
-use rtime_core::clock::Clock;
+use rtime_core::clock::{Clock, LeapIndicator};
 use rtime_core::config::RtimeConfig;
 use rtime_core::selection::select_sources;
 use rtime_core::servo::ServoConfig;
@@ -546,7 +546,9 @@ impl Daemon {
                             result.system_jitter * 1000.0,
                         );
                         if sel.initial_sync_allowed(result.truechimers.len(), now) {
-                            let new_state = synced_server_state(selected, result.system_jitter);
+                            let leap = vote_leap(&measurements, &result.truechimers);
+                            let new_state =
+                                synced_server_state(selected, result.system_jitter, leap);
                             let changed = {
                                 let mut state = server_state.write().await;
                                 let changed = state.stratum != new_state.stratum
@@ -576,6 +578,7 @@ impl Daemon {
                             let _ = self.offset_tx.send(Some(SelectedOffset {
                                 offset: result.system_offset,
                                 ledger_sequence,
+                                leap,
                             }));
 
                             if !ready.swap(true, Ordering::Relaxed) {
@@ -732,8 +735,31 @@ impl SelectionState {
     }
 }
 
+/// The leap warning a strict majority of the truechimers agree on, else
+/// `NoWarning`: one confused (or hostile) upstream cannot schedule a leap
+/// second for us and our clients.
+fn vote_leap(measurements: &[SourceMeasurement], truechimers: &[SourceId]) -> LeapIndicator {
+    let votes: Vec<LeapIndicator> = measurements
+        .iter()
+        .filter(|m| truechimers.contains(&m.id))
+        .map(|m| m.leap_indicator)
+        .collect();
+    let majority = votes.len() / 2 + 1;
+    [
+        LeapIndicator::LastMinute61Seconds,
+        LeapIndicator::LastMinute59Seconds,
+    ]
+    .into_iter()
+    .find(|leap| votes.iter().filter(|v| *v == leap).count() >= majority)
+    .unwrap_or(LeapIndicator::NoWarning)
+}
+
 /// Server state advertised while synchronized to `selected`.
-fn synced_server_state(selected: &SourceMeasurement, system_jitter: f64) -> ServerState {
+fn synced_server_state(
+    selected: &SourceMeasurement,
+    system_jitter: f64,
+    leap: LeapIndicator,
+) -> ServerState {
     // RFC 5905 §7.3: above stratum 1 the reference ID identifies the
     // upstream server (its IPv4 address), which lets downstream servers
     // detect timing loops. IPv6 upstreams would need an MD5 hash of the
@@ -762,7 +788,7 @@ fn synced_server_state(selected: &SourceMeasurement, system_jitter: f64) -> Serv
             .to_ntp_short()
             .saturating_add(selected.dispersion.abs().to_ntp_short())
             .saturating_add(NtpDuration::from_seconds_f64(system_jitter.max(0.0)).to_ntp_short()),
-        leap_indicator: selected.leap_indicator,
+        leap_indicator: leap,
         precision: ServerState::default().precision,
     }
 }
@@ -835,7 +861,21 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
 
-    use rtime_core::clock::LeapIndicator;
+    #[test]
+    fn leap_requires_majority() {
+        let t0 = Instant::now();
+        let rtt = Duration::from_millis(1);
+        let mut ms: Vec<SourceMeasurement> = (1..=3)
+            .map(|n| ntp_measurement(n, 0, t0, rtt).measurement)
+            .collect();
+        let ids: Vec<SourceId> = ms.iter().map(|m| m.id.clone()).collect();
+        ms[0].leap_indicator = LeapIndicator::LastMinute61Seconds;
+        assert_eq!(vote_leap(&ms, &ids), LeapIndicator::NoWarning);
+        ms[1].leap_indicator = LeapIndicator::LastMinute61Seconds;
+        assert_eq!(vote_leap(&ms, &ids), LeapIndicator::LastMinute61Seconds);
+        // Falsetickers do not vote.
+        assert_eq!(vote_leap(&ms, &ids[2..]), LeapIndicator::NoWarning);
+    }
 
     #[test]
     fn initial_sync_waits_for_min_sources() {
@@ -876,7 +916,7 @@ mod tests {
         let mut m = ntp_measurement(7, 0, Instant::now(), Duration::from_millis(1)).measurement;
         m.root_delay = NtpDuration::from_seconds_f64(70_000.0);
         m.root_dispersion = NtpDuration::from_seconds_f64(70_000.0);
-        let state = synced_server_state(&m, 0.001);
+        let state = synced_server_state(&m, 0.001, LeapIndicator::NoWarning);
         assert_eq!(state.root_delay, u32::MAX);
         assert_eq!(state.root_dispersion, u32::MAX);
         assert_eq!(state.stratum, 3);

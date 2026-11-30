@@ -132,6 +132,20 @@ All notable changes to this project are documented here. The format is based on
 - FreeBSD-only clippy warnings fixed (`cargo clippy --target
   x86_64-unknown-freebsd` is clean).
 
+- **Leap seconds.** The advertised leap indicator is now the strict
+  majority of the truechimers (previously the system peer alone), and when
+  disciplining, the kernel leap second (STA_INS / STA_DEL via adjtimex /
+  ntp_adjtime) is armed on the last day of the month, so the local clock
+  inserts the second instead of being stepped 1 s afterwards.
+- `general.log_level` is honoured (it was parsed but unused). Precedence:
+  `RUST_LOG`, then `--log-level`, then the config file.
+- Unknown config keys are logged as warnings with their full path; settings
+  accepted but not implemented (`clock.interface` other than `system`, PTP
+  `udp-ipv6` transport or `p2p` delay mechanism) are logged as errors.
+- rtime-refclock: the NMEA parser rejects non-ASCII input (a multi-byte
+  character could panic a byte-offset slice) and out-of-range times and
+  dates.
+
 ### Security
 
 - **NTS was advertised but never used by the daemon.** `nts = true` on a
@@ -171,6 +185,9 @@ All notable changes to this project are documented here. The format is based on
   `to_u16()`. `RecordType::from_u16` is infallible.
 
 ### Changed (rtime-core)
+
+- `Clock` gains `set_leap` (default: `NotSupported`); `UnixClock`
+  implements it on Linux and FreeBSD.
 
 - `RtimeConfig::warnings()` reports accepted-but-ineffective settings.
 

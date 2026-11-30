@@ -27,6 +27,13 @@ pub trait Clock: Send + Sync {
 
     /// Whether this clock supports discipline (has CAP_SYS_TIME or equivalent).
     fn is_adjustable(&self) -> bool;
+
+    /// Arm (or with `NoWarning`, disarm) a kernel leap second at the end of
+    /// the current UTC day. Clocks without kernel leap support return
+    /// `NotSupported` (the default).
+    fn set_leap(&self, _leap: LeapIndicator) -> Result<(), ClockError> {
+        Err(ClockError::NotSupported)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -498,6 +498,26 @@ impl RtimeConfig {
                 "ntp.nts.enabled = true is not supported yet; no NTS-KE listener is started".into(),
             );
         }
+        if self.clock.interface != "system" {
+            out.push(format!(
+                "clock.interface = '{}' is not supported yet; the system clock is disciplined",
+                self.clock.interface
+            ));
+        }
+        if self.ptp.enabled {
+            if self.ptp.transport != "udp-ipv4" {
+                out.push(format!(
+                    "ptp.transport = '{}' is not supported; using udp-ipv4",
+                    self.ptp.transport
+                ));
+            }
+            if self.ptp.delay_mechanism != "e2e" {
+                out.push(format!(
+                    "ptp.delay_mechanism = '{}' is not supported; using e2e",
+                    self.ptp.delay_mechanism
+                ));
+            }
+        }
         out
     }
 }

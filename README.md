@@ -61,12 +61,16 @@ Root (or `CAP_SYS_TIME` + `CAP_NET_BIND_SERVICE`) is required to bind port 123 a
 ## Configuration
 
 rTime is configured via a TOML file. See `rtime.toml` for a complete example.
+Unknown keys are ignored but logged as warnings at startup (they are usually
+typos that leave a setting at its default), and accepted-but-unimplemented
+settings (`nts`, `clock.interface` other than `system`, PTP `udp-ipv6` /
+`p2p`) are logged as errors.
 
 ### `[general]`
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `log_level` | `"info"` | Log verbosity: `trace`, `debug`, `info`, `warn`, `error` |
+| `log_level` | `"info"` | Log verbosity: `trace`, `debug`, `info`, `warn`, `error`. Overridden by `--log-level`, which is overridden by `RUST_LOG` |
 
 ### `[clock]`
 
@@ -79,7 +83,7 @@ rTime is configured via a TOML file. See `rtime.toml` for a complete example.
 | `min_sources` | `2` | Agreeing sources required before the first clock correction (capped at the number of configured sources), so one reply cannot decide the initial step |
 | `initial_sync_wait_secs` | `60` | How long the first correction waits for `min_sources` before proceeding with fewer |
 | `panic_restart_after` | `8` | After this many consecutive offsets refused by the panic clamp, exit with an error so the supervisor restarts the daemon and `allow_initial_step` can recover the clock. `0` disables |
-| `interface` | `"system"` | Clock interface (`system` for standard adjtime) |
+| `interface` | `"system"` | Clock interface. Only `system` is implemented |
 
 ### `[ntp]`
 
@@ -94,7 +98,8 @@ Each source is an upstream NTP server to synchronize from:
 
 | Key | Required | Description |
 |-----|----------|-------------|
-| `address` | Yes | Host or host:port of the upstream NTP server |
+| `address` | Yes | `host`, `host:port`, an IPv4 literal, a bare IPv6 literal (`2001:db8::1`) or `[v6]:port`. Hostnames are resolved asynchronously with retry, re-resolved every 6 h and after repeated failures; an unresolvable source never stops the daemon |
+| `min_poll` / `max_poll` | No | Poll interval bounds as log2 seconds (defaults 4 = 16 s and 10 = 1024 s). The interval adapts between them; failures back off towards `max_poll`, and Kiss-o'-Death RATE / DENY are honoured |
 | `nts` | No | Reserved. NTS is not implemented in the daemon yet: setting `true` logs an error at startup and the source is queried with plain NTPv4 |
 
 ### `[metrics]`

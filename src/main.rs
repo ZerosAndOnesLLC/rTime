@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use rtime_core::config::RtimeConfig;
 use rtime_core::timestamp::NtpTimestamp;
@@ -46,9 +46,10 @@ struct Cli {
     #[arg(long)]
     no_discipline: bool,
 
-    /// Log level
-    #[arg(short, long, default_value = "info")]
-    log_level: String,
+    /// Log level (overrides `general.log_level` from the config file;
+    /// `RUST_LOG` overrides both)
+    #[arg(short, long)]
+    log_level: Option<String>,
 
     /// Output logs as JSON (structured logging)
     #[arg(long)]
@@ -179,34 +180,151 @@ async fn shutdown_signal() -> &'static str {
 /// How long to wait for tasks to stop after a shutdown signal.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-/// Load the rTime configuration from a TOML file.
-/// Returns a default config if the file does not exist.
-fn load_config(path: &str) -> Result<RtimeConfig> {
-    let path = Path::new(path);
-    if !path.exists() {
-        info!(
-            "Config file not found at {}, using defaults",
-            path.display()
-        );
-        return Ok(RtimeConfig::default());
+/// A loaded configuration plus what should be reported about it once
+/// logging is up.
+struct LoadedConfig {
+    config: RtimeConfig,
+    /// `None` if the file did not exist (defaults are used).
+    path: Option<String>,
+    /// Keys in the file that rtime does not recognise (likely typos).
+    unknown_keys: Vec<String>,
+}
+
+/// Load the rTime configuration from a TOML file. Returns a default config
+/// if the file does not exist. Does not log (logging is configured from the
+/// result).
+fn load_config(path: &str) -> Result<LoadedConfig> {
+    let p = Path::new(path);
+    if !p.exists() {
+        return Ok(LoadedConfig {
+            config: RtimeConfig::default(),
+            path: None,
+            unknown_keys: Vec::new(),
+        });
     }
 
-    let contents = std::fs::read_to_string(path)
-        .context(format!("failed to read config file: {}", path.display()))?;
-
+    let contents = std::fs::read_to_string(p)
+        .with_context(|| format!("failed to read config file: {}", p.display()))?;
     let config: RtimeConfig = toml::from_str(&contents)
-        .context(format!("failed to parse config file: {}", path.display()))?;
+        .with_context(|| format!("failed to parse config file: {}", p.display()))?;
+    let unknown_keys = toml::from_str::<toml::Table>(&contents)
+        .map(|t| unknown_config_keys(&t))
+        .unwrap_or_default();
 
-    info!("Loaded config from {}", path.display());
-    Ok(config)
+    Ok(LoadedConfig {
+        config,
+        path: Some(p.display().to_string()),
+        unknown_keys,
+    })
+}
+
+/// Keys accepted in each config table. Unknown keys are tolerated (so a
+/// config written for a newer version still loads) but reported, since they
+/// are usually typos that silently leave a setting at its default.
+const CONFIG_SCHEMA: &[(&str, &[&str])] = &[
+    (
+        "",
+        &["general", "clock", "ntp", "ptp", "metrics", "management"],
+    ),
+    ("general", &["log_level"]),
+    (
+        "clock",
+        &[
+            "discipline",
+            "step_threshold_ms",
+            "panic_threshold_ms",
+            "allow_initial_step",
+            "panic_restart_after",
+            "min_sources",
+            "initial_sync_wait_secs",
+            "interface",
+        ],
+    ),
+    (
+        "ntp",
+        &[
+            "enabled",
+            "listen",
+            "rate_limit",
+            "rate_burst",
+            "nts",
+            "sources",
+        ],
+    ),
+    (
+        "ntp.nts",
+        &["enabled", "ke_listen", "certificate", "private_key"],
+    ),
+    ("ntp.sources", &["address", "nts", "min_poll", "max_poll"]),
+    (
+        "ptp",
+        &[
+            "enabled",
+            "domain",
+            "interface",
+            "transport",
+            "priority1",
+            "priority2",
+            "delay_mechanism",
+        ],
+    ),
+    ("metrics", &["enabled", "listen"]),
+    ("management", &["enabled", "listen", "api_key"]),
+];
+
+fn unknown_config_keys(root: &toml::Table) -> Vec<String> {
+    fn walk(table: &toml::Table, path: &str, out: &mut Vec<String>) {
+        let Some((_, known)) = CONFIG_SCHEMA.iter().find(|(p, _)| *p == path) else {
+            return;
+        };
+        for (key, value) in table {
+            let full = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            if !known.contains(&key.as_str()) {
+                out.push(full);
+                continue;
+            }
+            match value {
+                toml::Value::Table(t) => walk(t, &full, out),
+                toml::Value::Array(items) => {
+                    for item in items {
+                        if let toml::Value::Table(t) = item {
+                            walk(t, &full, out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, "", &mut out);
+    out
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    // Daemon mode reads the config before logging starts so that
+    // `general.log_level` can take effect.
+    let loaded = if cli.server.is_none() {
+        Some(load_config(&cli.config)?)
+    } else {
+        None
+    };
+
+    // Precedence: RUST_LOG, then --log-level, then general.log_level.
+    let level = cli
+        .log_level
+        .clone()
+        .or_else(|| loaded.as_ref().map(|l| l.config.general.log_level.clone()))
+        .unwrap_or_else(|| "info".to_string());
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&cli.log_level));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&level));
 
     if cli.json_log {
         tracing_subscriber::fmt()
@@ -239,8 +357,19 @@ async fn main() -> Result<()> {
             }
         };
 
-        // Daemon mode: load config and run the full daemon.
-        let mut config = load_config(&cli.config)?;
+        // Daemon mode: run the full daemon.
+        let LoadedConfig {
+            mut config,
+            path,
+            unknown_keys,
+        } = loaded.context("daemon mode without a loaded config")?;
+        match &path {
+            Some(p) => info!("Loaded config from {}", p),
+            None => info!("Config file not found at {}, using defaults", cli.config),
+        }
+        for key in &unknown_keys {
+            warn!("Configuration: unknown key `{}` is ignored (typo?)", key);
+        }
         config
             .validate()
             .context("configuration validation failed")?;
@@ -361,4 +490,55 @@ async fn run_single_query(server: &str, count: u32, liveness_only: bool) -> Resu
         bail!("no successful responses from {}", server);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_keys_are_reported_with_path() {
+        let table: toml::Table = toml::from_str(
+            r#"
+            [general]
+            log_level = "debug"
+            loglevel = "x"
+
+            [clock]
+            step_treshold_ms = 5
+
+            [[ntp.sources]]
+            address = "a"
+            minpoll = 3
+
+            [bogus]
+            k = 1
+            "#,
+        )
+        .unwrap();
+        let mut keys = unknown_config_keys(&table);
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "bogus",
+                "clock.step_treshold_ms",
+                "general.loglevel",
+                "ntp.sources.minpoll"
+            ]
+        );
+    }
+
+    #[test]
+    fn sample_configs_have_no_unknown_keys() {
+        for path in ["rtime.toml", "deploy/rtime.docker.toml"] {
+            let text = std::fs::read_to_string(path).unwrap();
+            let table: toml::Table = toml::from_str(&text).unwrap();
+            assert!(
+                unknown_config_keys(&table).is_empty(),
+                "{path}: {:?}",
+                unknown_config_keys(&table)
+            );
+        }
+    }
 }
