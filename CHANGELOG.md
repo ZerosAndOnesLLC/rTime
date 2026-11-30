@@ -4,7 +4,36 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.17.0]
+
+Production-hardening release (PR #107, issues #78-#106). Daemon
+configuration files from 0.16 keep working; see *Behaviour changes* first.
+
+### Behaviour changes
+
+- With two or more configured sources, the first clock correction waits
+  until `clock.min_sources` (default 2) sources agree, or
+  `clock.initial_sync_wait_secs` (default 60) has passed.
+- The server advertises stratum 16 / LI=3 and `/ready` returns 503 once all
+  sources are lost (holdover), instead of claiming synchronization forever.
+- The advertised reference ID is the upstream's IPv4 address (RFC 5905).
+- `nts = true` / `[ntp.nts] enabled = true` log an error at every start
+  (NTS was never active in the daemon).
+- An unknown PTP interface name is an error; PTP offsets now have the
+  correct sign and TAI is converted to UTC.
+- The systemd unit is `Type=exec` with `RuntimeDirectory=rtime`.
+
+### Breaking (library API)
+
+- rtime-core: `ClockConfig` gains `min_sources` and
+  `initial_sync_wait_secs` (struct literals must set them or use
+  `..Default::default()`); `select_sources` excludes unfit sources.
+- rtime-ntp: `ClientError` gains `Unsynchronized` and `BogusHeader`;
+  `PollInterval::with_bounds` clamps to `1..=17`.
+- rtime-nts: `RecordType` gains `Unknown(u16)`, is no longer
+  `#[repr(u16)]` (use `to_u16()`), and `from_u16` is infallible.
+- rtime-net: `ReceivedPacket` carries `len` and `kernel_timestamp` instead
+  of a `data: Vec<u8>` copy.
 
 ### Fixed
 
