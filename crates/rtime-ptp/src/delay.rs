@@ -48,6 +48,34 @@ pub fn compute_e2e(
     (offset, delay)
 }
 
+/// [`compute_e2e`] with correction fields applied (IEEE 1588-2019 §11.3.2).
+///
+/// `sync_correction_ns` is the sum of the Sync and Follow_Up correction
+/// fields, `delay_resp_correction_ns` the Delay_Resp correction field (both
+/// already converted from scaled nanoseconds). Transparent clocks put their
+/// residence time there; ignoring it biases offset and delay.
+///
+/// Returns `(offset, delay)` with the same sign convention as
+/// [`compute_e2e`]: positive offset means the slave is ahead.
+pub fn compute_e2e_corrected(
+    t1: PtpTimestamp,
+    t2: PtpTimestamp,
+    t3: PtpTimestamp,
+    t4: PtpTimestamp,
+    sync_correction_ns: i64,
+    delay_resp_correction_ns: i64,
+) -> (NtpDuration, NtpDuration) {
+    let forward = ptp_diff(t2, t1) - NtpDuration::from_nanos(sync_correction_ns);
+    let reverse = ptp_diff(t4, t3) - NtpDuration::from_nanos(delay_resp_correction_ns);
+    ((forward - reverse) / 2, (forward + reverse) / 2)
+}
+
+/// Convert a PTP correction field (scaled nanoseconds, 2^-16 ns units) to
+/// whole nanoseconds.
+pub fn correction_to_nanos(correction_field: i64) -> i64 {
+    correction_field >> 16
+}
+
 /// State tracker for collecting E2E delay measurement timestamps.
 ///
 /// Collects timestamps as they arrive from the protocol exchange and
@@ -114,6 +142,20 @@ impl E2eDelayState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrected_e2e_removes_residence_time() {
+        // True offset 0, path delay 1 ms each way, plus 200 us residence in a
+        // transparent clock on each direction, reported via correctionField.
+        let t1 = PtpTimestamp::new(100, 0);
+        let t2 = PtpTimestamp::new(100, 1_200_000);
+        let t3 = PtpTimestamp::new(101, 0);
+        let t4 = PtpTimestamp::new(101, 1_200_000);
+        let (offset, delay) = compute_e2e_corrected(t1, t2, t3, t4, 200_000, 200_000);
+        assert_eq!(offset.to_nanos(), 0);
+        assert_eq!(delay.to_nanos(), 1_000_000);
+        assert_eq!(correction_to_nanos(200_000 << 16), 200_000);
+    }
 
     #[test]
     fn symmetric_delay_zero_offset() {

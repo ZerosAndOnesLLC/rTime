@@ -39,7 +39,17 @@ pub enum ClientError {
 
     #[error("Kiss-o'-Death received: {0:?}")]
     KissOfDeath(KissCode),
+
+    #[error("server is unsynchronized (leap={0:?}, stratum={1})")]
+    Unsynchronized(LeapIndicator, u8),
+
+    #[error("server header fails sanity checks: {0}")]
+    BogusHeader(&'static str),
 }
+
+/// Maximum root delay/2 + root dispersion a server may advertise (RFC 5905
+/// MAXDISP, 16 s). Anything larger is not a usable time source.
+pub const MAX_DISPERSION_SECS: u32 = 16;
 
 /// Build a client request packet.
 ///
@@ -85,6 +95,29 @@ pub fn process_response(
     if response.stratum == 0 {
         let kod = KissCode::from_reference_id(response.reference_id);
         return Err(ClientError::KissOfDeath(kod));
+    }
+
+    // RFC 5905 §8 packet sanity checks: never feed an unsynchronized or
+    // nonsensical server into selection.
+    if response.leap_indicator == LeapIndicator::AlarmUnsynchronized || response.stratum >= 16 {
+        return Err(ClientError::Unsynchronized(
+            response.leap_indicator,
+            response.stratum,
+        ));
+    }
+    if response.reference_ts == NtpTimestamp::ZERO {
+        return Err(ClientError::BogusHeader("reference timestamp is zero"));
+    }
+    if response.reference_ts > response.transmit_ts {
+        return Err(ClientError::BogusHeader(
+            "reference timestamp is after transmit timestamp",
+        ));
+    }
+    // root_delay/2 + root_dispersion in 16.16 fixed point, computed in u64 so
+    // attacker-controlled values cannot overflow.
+    let root_distance = u64::from(response.root_delay) / 2 + u64::from(response.root_dispersion);
+    if root_distance >= u64::from(MAX_DISPERSION_SECS) << 16 {
+        return Err(ClientError::BogusHeader("root distance exceeds 16 s"));
     }
 
     let t2 = response.receive_ts;
@@ -186,6 +219,76 @@ mod tests {
             cookie,
         );
         assert!(matches!(result, Err(ClientError::OriginMismatch)));
+    }
+
+    fn good_response(cookie: NtpTimestamp) -> NtpPacket {
+        NtpPacket {
+            leap_indicator: LeapIndicator::NoWarning,
+            version: 4,
+            mode: NtpMode::Server,
+            stratum: 2,
+            poll: 6,
+            precision: -20,
+            root_delay: 0x0000_1000,
+            root_dispersion: 0x0000_1000,
+            reference_id: 0,
+            reference_ts: NtpTimestamp::new(999, 0),
+            origin_ts: cookie,
+            receive_ts: NtpTimestamp::new(1000, 0),
+            transmit_ts: NtpTimestamp::new(1000, 0),
+        }
+    }
+
+    fn run(response: &NtpPacket, cookie: NtpTimestamp) -> Result<NtpResult, ClientError> {
+        process_response(
+            response,
+            NtpTimestamp::new(1000, 0),
+            NtpTimestamp::new(1000, 0),
+            cookie,
+        )
+    }
+
+    #[test]
+    fn process_response_accepts_sane_header() {
+        let cookie = NtpTimestamp::new(1000, 0);
+        assert!(run(&good_response(cookie), cookie).is_ok());
+    }
+
+    #[test]
+    fn process_response_rejects_unsynchronized() {
+        let cookie = NtpTimestamp::new(1000, 0);
+        let mut r = good_response(cookie);
+        r.leap_indicator = LeapIndicator::AlarmUnsynchronized;
+        assert!(matches!(
+            run(&r, cookie),
+            Err(ClientError::Unsynchronized(..))
+        ));
+
+        let mut r = good_response(cookie);
+        r.stratum = 16;
+        assert!(matches!(
+            run(&r, cookie),
+            Err(ClientError::Unsynchronized(..))
+        ));
+    }
+
+    #[test]
+    fn process_response_rejects_bogus_header() {
+        let cookie = NtpTimestamp::new(1000, 0);
+
+        let mut r = good_response(cookie);
+        r.reference_ts = NtpTimestamp::ZERO;
+        assert!(matches!(run(&r, cookie), Err(ClientError::BogusHeader(_))));
+
+        let mut r = good_response(cookie);
+        r.reference_ts = NtpTimestamp::new(2000, 0);
+        assert!(matches!(run(&r, cookie), Err(ClientError::BogusHeader(_))));
+
+        // Attacker-sized root delay/dispersion: rejected, no overflow.
+        let mut r = good_response(cookie);
+        r.root_delay = u32::MAX;
+        r.root_dispersion = u32::MAX;
+        assert!(matches!(run(&r, cookie), Err(ClientError::BogusHeader(_))));
     }
 
     #[test]

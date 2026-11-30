@@ -23,9 +23,10 @@ impl PollInterval {
         }
     }
 
-    /// Create with custom min/max bounds.
+    /// Create with custom min/max bounds. Exponents are clamped to `1..=17`
+    /// (2 s .. ~36 h) and `max` is raised to `min` if necessary.
     pub fn with_bounds(min: i8, max: i8) -> Self {
-        let min = min.clamp(4, 17);
+        let min = min.clamp(1, 17);
         let max = max.clamp(min, 17);
         Self {
             current: min,
@@ -56,6 +57,21 @@ impl PollInterval {
         if self.current > self.min {
             self.current -= 1;
         }
+    }
+
+    /// Set the poll exponent directly, clamped to the configured bounds.
+    pub fn set_exponent(&mut self, exponent: i8) {
+        self.current = exponent.clamp(self.min, self.max);
+    }
+
+    /// Minimum poll exponent.
+    pub fn min_exponent(&self) -> i8 {
+        self.min
+    }
+
+    /// Maximum poll exponent.
+    pub fn max_exponent(&self) -> i8 {
+        self.max
     }
 
     /// Reset to minimum poll interval.
@@ -105,6 +121,17 @@ mod tests {
         pi.decrease();
         pi.decrease(); // should be clamped at min
         assert_eq!(pi.exponent(), 6);
+    }
+
+    #[test]
+    fn set_exponent_is_clamped() {
+        let mut pi = PollInterval::with_bounds(4, 10);
+        pi.set_exponent(20);
+        assert_eq!(pi.exponent(), 10);
+        pi.set_exponent(-3);
+        assert_eq!(pi.exponent(), 4);
+        pi.set_exponent(7);
+        assert_eq!(pi.exponent(), 7);
     }
 
     #[test]

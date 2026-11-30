@@ -45,10 +45,29 @@ impl InstanceLock {
     }
 }
 
-/// Acquire an exclusive lock on `/var/run/<name>.lock`. Returns
-/// `AlreadyRunning(pid)` if held. The lock auto-releases on process death.
+/// Acquire an exclusive lock on `<dir>/<name>.lock`, where `<dir>` is the
+/// systemd-provided `$RUNTIME_DIRECTORY` when set (writable under
+/// `DynamicUser` + `ProtectSystem=strict`) and `/var/run` otherwise.
+/// Returns `AlreadyRunning(pid)` if held. The lock auto-releases on process
+/// death.
 pub fn acquire(name: &str) -> Result<InstanceLock, InstanceLockError> {
-    acquire_at(&PathBuf::from(format!("/var/run/{name}.lock")))
+    acquire_at(&lock_dir().join(format!("{name}.lock")))
+}
+
+fn lock_dir() -> PathBuf {
+    runtime_dir_from(std::env::var_os("RUNTIME_DIRECTORY"))
+}
+
+/// `$RUNTIME_DIRECTORY` may list several directories separated by ':'; use
+/// the first. Falls back to `/var/run`.
+fn runtime_dir_from(var: Option<std::ffi::OsString>) -> PathBuf {
+    var.and_then(|v| {
+        v.to_str()
+            .and_then(|s| s.split(':').next())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    })
+    .unwrap_or_else(|| PathBuf::from("/var/run"))
 }
 
 /// Like `acquire` but takes an explicit path (used by tests).
@@ -66,7 +85,11 @@ pub fn acquire_at(path: &Path) -> Result<InstanceLock, InstanceLockError> {
         })?;
 
     let flock = nix::libc::flock {
+        // F_WRLCK is c_int on Linux but already c_short on FreeBSD.
+        #[cfg(not(target_os = "freebsd"))]
         l_type: nix::libc::F_WRLCK as i16,
+        #[cfg(target_os = "freebsd")]
+        l_type: nix::libc::F_WRLCK,
         l_whence: nix::libc::SEEK_SET as i16,
         l_start: 0,
         l_len: 0,
@@ -116,6 +139,20 @@ impl OpenOptionsExt for OpenOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_directory_is_preferred() {
+        assert_eq!(runtime_dir_from(None), PathBuf::from("/var/run"));
+        assert_eq!(
+            runtime_dir_from(Some("/run/rtime".into())),
+            PathBuf::from("/run/rtime")
+        );
+        assert_eq!(
+            runtime_dir_from(Some("/run/a:/run/b".into())),
+            PathBuf::from("/run/a")
+        );
+        assert_eq!(runtime_dir_from(Some("".into())), PathBuf::from("/var/run"));
+    }
     use std::path::PathBuf;
 
     fn tmp_lock(name: &str) -> PathBuf {

@@ -1,0 +1,30 @@
+# Default configuration baked into the container image
+# (/etc/rtime/rtime.toml). Mount your own file over it to customise.
+
+[clock]
+# Disciplining the host clock from a container requires `--cap-add SYS_TIME`.
+# Without it rtime runs read-only (measures, serves time, adjusts nothing).
+discipline = true
+
+[ntp]
+enabled = true
+listen = "0.0.0.0:123"
+
+[[ntp.sources]]
+address = "time.cloudflare.com"
+
+[[ntp.sources]]
+address = "time.google.com"
+
+[[ntp.sources]]
+address = "pool.ntp.org"
+
+[[ntp.sources]]
+address = "time.apple.com"
+
+[metrics]
+enabled = true
+listen = "127.0.0.1:9100"
+
+[management]
+enabled = false

@@ -103,6 +103,20 @@ fn full_config() {
     assert_eq!(config.ntp.sources[1].address, "time.cloudflare.com");
     assert!(config.ntp.sources[1].nts);
 
+    // NTS, a PHC clock interface, udp-ipv6 and p2p are accepted for
+    // compatibility but flagged loudly (not implemented).
+    let warnings = config.warnings();
+    assert_eq!(warnings.len(), 5, "{warnings:?}");
+    assert!(warnings[0].contains("time.cloudflare.com"));
+    for needle in [
+        "ntp.nts.enabled",
+        "clock.interface",
+        "ptp.transport",
+        "ptp.delay_mechanism",
+    ] {
+        assert!(warnings.iter().any(|w| w.contains(needle)), "{needle}");
+    }
+
     // PTP
     assert!(config.ptp.enabled);
     assert_eq!(config.ptp.domain, 24);

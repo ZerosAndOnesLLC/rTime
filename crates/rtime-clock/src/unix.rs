@@ -1,4 +1,4 @@
-use rtime_core::clock::{Clock, ClockError};
+use rtime_core::clock::{Clock, ClockError, LeapIndicator};
 use rtime_core::timestamp::{NtpDuration, NtpTimestamp};
 
 use crate::adjtime::Timex;
@@ -6,6 +6,37 @@ use crate::adjtime::Timex;
 /// FreeBSD MOD_FREQUENCY constant for ntp_adjtime().
 #[cfg(target_os = "freebsd")]
 const MOD_FREQUENCY: u32 = 0x0002;
+
+/// FreeBSD MOD_STATUS constant for ntp_adjtime().
+#[cfg(target_os = "freebsd")]
+const MOD_STATUS: u32 = 0x0010;
+
+/// Kernel leap-second status bits (same values on Linux and FreeBSD).
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+const STA_INS: libc::c_int = 0x0010;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+const STA_DEL: libc::c_int = 0x0020;
+
+/// Status word with the leap bits replaced to match `leap`, all other bits
+/// preserved.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn leap_status(current: libc::c_int, leap: LeapIndicator) -> libc::c_int {
+    let bits = match leap {
+        LeapIndicator::LastMinute61Seconds => STA_INS,
+        LeapIndicator::LastMinute59Seconds => STA_DEL,
+        _ => 0,
+    };
+    (current & !(STA_INS | STA_DEL)) | bits
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn map_eperm(err: std::io::Error) -> ClockError {
+    if err.raw_os_error() == Some(libc::EPERM) {
+        ClockError::PermissionDenied
+    } else {
+        ClockError::Os(err)
+    }
+}
 
 /// Real system clock using POSIX clock_gettime(CLOCK_REALTIME).
 pub struct UnixClock {
@@ -49,7 +80,7 @@ impl UnixClock {
         if crate::adjtime::ntp_adjtime(&mut tx).is_err() {
             return false;
         }
-        tx.0.modes = MOD_FREQUENCY as u32;
+        tx.0.modes = MOD_FREQUENCY;
         crate::adjtime::ntp_adjtime(&mut tx).is_ok()
     }
 
@@ -137,7 +168,7 @@ impl UnixClock {
         let freq = (ppm * 65536.0) as i64;
 
         let mut tx = Timex::new();
-        tx.0.modes = MOD_FREQUENCY as u32;
+        tx.0.modes = MOD_FREQUENCY;
         tx.0.freq = freq;
 
         crate::adjtime::ntp_adjtime(&mut tx).map_err(|err| {
@@ -152,6 +183,43 @@ impl UnixClock {
 
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     fn adjust_frequency_impl(&self, _ppm: f64) -> Result<(), ClockError> {
+        Err(ClockError::NotSupported)
+    }
+
+    // --- leap second (platform-specific helpers) ---
+
+    #[cfg(target_os = "linux")]
+    fn set_leap_impl(&self, leap: LeapIndicator) -> Result<(), ClockError> {
+        let mut tx = Timex::new(); // modes = 0 => query
+        crate::adjtime::adjtimex(&mut tx).map_err(ClockError::Os)?;
+        let status = leap_status(tx.0.status, leap);
+        if status == tx.0.status {
+            return Ok(());
+        }
+        let mut tx = Timex::new();
+        tx.0.modes = libc::ADJ_STATUS;
+        tx.0.status = status;
+        crate::adjtime::adjtimex(&mut tx).map_err(map_eperm)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "freebsd")]
+    fn set_leap_impl(&self, leap: LeapIndicator) -> Result<(), ClockError> {
+        let mut tx = Timex::new(); // modes = 0 => query
+        crate::adjtime::ntp_adjtime(&mut tx).map_err(ClockError::Os)?;
+        let status = leap_status(tx.0.status, leap);
+        if status == tx.0.status {
+            return Ok(());
+        }
+        let mut tx = Timex::new();
+        tx.0.modes = MOD_STATUS;
+        tx.0.status = status;
+        crate::adjtime::ntp_adjtime(&mut tx).map_err(map_eperm)?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    fn set_leap_impl(&self, _leap: LeapIndicator) -> Result<(), ClockError> {
         Err(ClockError::NotSupported)
     }
 
@@ -222,6 +290,13 @@ impl Clock for UnixClock {
     fn is_adjustable(&self) -> bool {
         self.adjustable
     }
+
+    fn set_leap(&self, leap: LeapIndicator) -> Result<(), ClockError> {
+        if !self.adjustable {
+            return Err(ClockError::PermissionDenied);
+        }
+        self.set_leap_impl(leap)
+    }
 }
 
 /// Split a signed nanosecond duration into a normalized `(tv_sec, tv_nsec)`
@@ -243,6 +318,24 @@ fn split_timespec(nanos: i64) -> (i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn leap_status_preserves_other_bits() {
+        let pll_unsync = 0x0001 | 0x0040;
+        assert_eq!(
+            leap_status(pll_unsync, LeapIndicator::LastMinute61Seconds),
+            pll_unsync | STA_INS
+        );
+        assert_eq!(
+            leap_status(pll_unsync | STA_INS, LeapIndicator::LastMinute59Seconds),
+            pll_unsync | STA_DEL
+        );
+        assert_eq!(
+            leap_status(pll_unsync | STA_DEL, LeapIndicator::NoWarning),
+            pll_unsync
+        );
+    }
 
     #[test]
     fn split_timespec_normalizes_negative_subsecond() {

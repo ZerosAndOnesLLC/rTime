@@ -203,10 +203,14 @@ impl NtpDuration {
     }
 
     /// Convert to NTP short format (16.16 fixed-point, in seconds).
-    /// Only works for non-negative durations.
+    /// Negative durations map to zero; durations of 65536 s or more
+    /// saturate to `u32::MAX` instead of wrapping.
     pub fn to_ntp_short(self) -> u32 {
         let nanos = self.to_nanos().max(0) as u64;
         let seconds = nanos / 1_000_000_000;
+        if seconds > 0xFFFF {
+            return u32::MAX;
+        }
         let frac_nanos = nanos % 1_000_000_000;
         let frac = (frac_nanos * 65536) / 1_000_000_000;
         ((seconds as u32) << 16) | (frac as u32)
@@ -285,6 +289,19 @@ impl fmt::Display for NtpDuration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn to_ntp_short_saturates() {
+        assert_eq!(
+            NtpDuration::from_seconds_f64(70_000.0).to_ntp_short(),
+            u32::MAX
+        );
+        assert_eq!(NtpDuration::from_millis(-5).to_ntp_short(), 0);
+        assert_eq!(
+            NtpDuration::from_seconds_f64(1.0).to_ntp_short(),
+            0x0001_0000
+        );
+    }
 
     #[test]
     fn ntp_timestamp_roundtrip_bytes() {

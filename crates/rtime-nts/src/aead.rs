@@ -5,9 +5,8 @@
 //! "256" refers to the output tag size (256 bits = 32 bytes), while
 //! internally it uses two 128-bit subkeys, totaling a 32-byte key.
 
-use aes_siv::Aes128SivAead;
-use aes_siv::Nonce;
-use aes_siv::aead::{Aead, KeyInit, Payload};
+use aes_siv::aead::KeyInit;
+use aes_siv::siv::Aes128Siv;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{AEAD_AES_SIV_CMAC_256_KEYLEN, NtsError};
@@ -111,59 +110,34 @@ impl NtsAead {
     }
 }
 
-/// Encrypt using AES-SIV-CMAC-256.
+/// Encrypt using AEAD_AES_SIV_CMAC_256 (RFC 5297 / RFC 5116 §5.4).
 ///
-/// AES-SIV is a nonce-misuse-resistant AEAD. In this implementation, the caller's
-/// nonce and AAD are combined into the associated data for the SIV construction.
-/// The AEAD nonce parameter is set to all zeros (the SIV itself provides
-/// the initialization vector for the underlying CTR mode encryption).
+/// RFC 8915 §5.6 feeds the NTP header plus preceding extension fields as the
+/// associated data and the authenticator's nonce as the AEAD nonce. In
+/// RFC 5297 S2V a nonce is the *last* associated-data component, so the
+/// header vector is `[aad, nonce]`. This is the same construction as the
+/// standard `Aes128SivAead` AEAD interface, but accepts any nonce length
+/// (NTS allows nonces of 16 bytes or more).
 fn encrypt_aes_siv(
     key: &[u8; AEAD_AES_SIV_CMAC_256_KEYLEN],
     nonce: &[u8],
     plaintext: &[u8],
     aad: &[u8],
 ) -> Result<Vec<u8>, NtsError> {
-    let cipher = Aes128SivAead::new(key.into());
-
-    // Combine the caller's nonce and AAD into the SIV associated data.
-    let mut combined_aad = Vec::with_capacity(nonce.len() + aad.len());
-    combined_aad.extend_from_slice(nonce);
-    combined_aad.extend_from_slice(aad);
-
-    let payload = Payload {
-        msg: plaintext,
-        aad: &combined_aad,
-    };
-
-    // Use a zero nonce for the Aead trait call. The SIV construction
-    // derives its own IV from the authentication tag.
-    let zero_nonce = Nonce::default();
-    cipher
-        .encrypt(&zero_nonce, payload)
+    Aes128Siv::new(key.into())
+        .encrypt([aad, nonce], plaintext)
         .map_err(|_| NtsError::EncryptionFailed)
 }
 
-/// Decrypt using AES-SIV-CMAC-256.
+/// Decrypt using AEAD_AES_SIV_CMAC_256 (see [`encrypt_aes_siv`]).
 fn decrypt_aes_siv(
     key: &[u8; AEAD_AES_SIV_CMAC_256_KEYLEN],
     nonce: &[u8],
     ciphertext: &[u8],
     aad: &[u8],
 ) -> Result<Vec<u8>, NtsError> {
-    let cipher = Aes128SivAead::new(key.into());
-
-    let mut combined_aad = Vec::with_capacity(nonce.len() + aad.len());
-    combined_aad.extend_from_slice(nonce);
-    combined_aad.extend_from_slice(aad);
-
-    let payload = Payload {
-        msg: ciphertext,
-        aad: &combined_aad,
-    };
-
-    let zero_nonce = Nonce::default();
-    cipher
-        .decrypt(&zero_nonce, payload)
+    Aes128Siv::new(key.into())
+        .decrypt([aad, nonce], ciphertext)
         .map_err(|_| NtsError::DecryptionFailed)
 }
 
@@ -171,6 +145,39 @@ fn decrypt_aes_siv(
 mod tests {
     use super::*;
     use rand::Rng;
+
+    /// Interop: our construction must equal the standard RFC 5116
+    /// AEAD_AES_SIV_CMAC_256 interface (nonce as the final S2V component),
+    /// which is what other NTS implementations use.
+    #[test]
+    fn matches_standard_aead_interface() {
+        use aes_siv::Aes128SivAead;
+        use aes_siv::aead::{Aead, Payload};
+
+        let key = random_key();
+        let nonce = [7u8; 16];
+        let aad = b"ntp header and preceding extension fields";
+        let plaintext = b"cookies";
+
+        let ours = encrypt_aes_siv(&key, &nonce, plaintext, aad).unwrap();
+        let standard = Aes128SivAead::new((&key).into())
+            .encrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
+            .unwrap();
+        assert_eq!(ours, standard);
+    }
+
+    #[test]
+    fn nonce_and_aad_are_not_interchangeable() {
+        let key = random_key();
+        let ct = encrypt_aes_siv(&key, b"0123456789abcdef", b"x", b"aad").unwrap();
+        assert!(decrypt_aes_siv(&key, b"aad", &ct, b"0123456789abcdef").is_err());
+    }
 
     fn random_key() -> [u8; AEAD_AES_SIV_CMAC_256_KEYLEN] {
         let mut key = [0u8; AEAD_AES_SIV_CMAC_256_KEYLEN];

@@ -8,6 +8,7 @@
 
 use std::time::{Duration, Instant};
 
+use rtime_core::clock::LeapIndicator;
 use rtime_core::source::SourceMeasurement;
 use rtime_core::timestamp::NtpDuration;
 
@@ -23,6 +24,8 @@ use rtime_core::timestamp::NtpDuration;
 pub struct SelectedOffset {
     pub offset: NtpDuration,
     pub ledger_sequence: u64,
+    /// Leap warning agreed by a majority of the truechimers.
+    pub leap: LeapIndicator,
 }
 
 /// A source measurement plus the monotonic window in which it was taken.

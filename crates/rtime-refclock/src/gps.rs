@@ -87,6 +87,13 @@ fn is_leap_year(y: u16) -> bool {
 fn validate_checksum(sentence: &str) -> bool {
     let sentence = sentence.trim();
 
+    // NMEA 0183 is ASCII. Rejecting anything else up front also guarantees
+    // every byte-offset slice below lands on a char boundary (a multi-byte
+    // character from a noisy line or spoofed receiver would otherwise panic).
+    if !sentence.is_ascii() {
+        return false;
+    }
+
     // Find the '$' start and '*' before checksum.
     let start = match sentence.find('$') {
         Some(i) => i + 1,
@@ -143,6 +150,7 @@ pub fn parse_gprmc(sentence: &str) -> Result<GpsFix, RefClockError> {
     let (hours, minutes, seconds, subsec_ms) = parse_nmea_time(fields[1])?;
     let valid = fields[2] == "A";
     let (day, month, year) = parse_rmc_date(fields[9])?;
+    check_date(day, month, year)?;
 
     Ok(GpsFix {
         hours,
@@ -194,6 +202,7 @@ pub fn parse_gpzda(sentence: &str) -> Result<GpsFix, RefClockError> {
     let year: u16 = fields[4]
         .parse()
         .map_err(|_| RefClockError::ParseError(format!("GPZDA: invalid year '{}'", fields[4])))?;
+    check_date(day, month, year)?;
 
     Ok(GpsFix {
         hours,
@@ -207,8 +216,43 @@ pub fn parse_gpzda(sentence: &str) -> Result<GpsFix, RefClockError> {
     })
 }
 
+/// Reject impossible calendar dates (month 13, February 30, ...).
+fn check_date(day: u8, month: u8, year: u16) -> Result<(), RefClockError> {
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => {
+            return Err(RefClockError::ParseError(format!("invalid month {month}")));
+        }
+    };
+    if day == 0 || day > days_in_month {
+        return Err(RefClockError::ParseError(format!(
+            "invalid day {day} for {year}-{month:02}"
+        )));
+    }
+    Ok(())
+}
+
 /// Parse NMEA time field "hhmmss.ss" into (hours, minutes, seconds, subsec_ms).
+/// Rejects out-of-range values (hours >= 24, minutes >= 60, seconds > 60;
+/// 60 is allowed for a leap second).
 fn parse_nmea_time(field: &str) -> Result<(u8, u8, u8, u16), RefClockError> {
+    let (hours, minutes, seconds, subsec_ms) = parse_nmea_time_fields(field)?;
+    if hours >= 24 || minutes >= 60 || seconds > 60 {
+        return Err(RefClockError::ParseError(format!(
+            "NMEA time out of range: '{field}'"
+        )));
+    }
+    Ok((hours, minutes, seconds, subsec_ms))
+}
+
+fn parse_nmea_time_fields(field: &str) -> Result<(u8, u8, u8, u16), RefClockError> {
+    if !field.is_ascii() {
+        return Err(RefClockError::ParseError("NMEA time is not ASCII".into()));
+    }
     if field.len() < 6 {
         return Err(RefClockError::ParseError(format!(
             "NMEA time too short: '{field}'"
@@ -251,6 +295,9 @@ fn parse_nmea_time(field: &str) -> Result<(u8, u8, u8, u16), RefClockError> {
 
 /// Parse RMC date field "ddmmyy" into (day, month, year).
 fn parse_rmc_date(field: &str) -> Result<(u8, u8, u16), RefClockError> {
+    if !field.is_ascii() {
+        return Err(RefClockError::ParseError("RMC date is not ASCII".into()));
+    }
     if field.len() < 6 {
         return Err(RefClockError::ParseError(format!(
             "RMC date too short: '{field}'"
@@ -343,6 +390,37 @@ impl GpsDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Append a valid checksum to an NMEA body (between '$' and '*').
+    fn with_checksum(body: &str) -> String {
+        let cs = body.bytes().fold(0u8, |a, b| a ^ b);
+        format!("${body}*{cs:02X}")
+    }
+
+    #[test]
+    fn non_ascii_input_is_rejected_not_panicking() {
+        // A 2-byte character right after '*' used to panic on slicing.
+        assert!(!validate_checksum("$GPRMC,123519,A*\u{e9}1"));
+        assert!(parse_gprmc("$GPRMC,1235\u{e9}9,A,,,,,,,230394,,*00").is_err());
+        assert!(parse_nmea_time("12\u{e9}519").is_err());
+        assert!(parse_rmc_date("23\u{e9}394").is_err());
+    }
+
+    #[test]
+    fn out_of_range_time_and_date_are_rejected() {
+        assert!(parse_nmea_time("995999").is_err());
+        assert!(parse_nmea_time("236100").is_err());
+        assert!(parse_nmea_time("235960").is_ok(), "leap second");
+        assert!(parse_nmea_time("235961").is_err());
+
+        let bad_month =
+            with_checksum("GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,231394,003.1,W");
+        assert!(parse_gprmc(&bad_month).is_err());
+        let feb30 = with_checksum("GPZDA,123519.00,30,02,2024,00,00");
+        assert!(parse_gpzda(&feb30).is_err());
+        let feb29 = with_checksum("GPZDA,123519.00,29,02,2024,00,00");
+        assert!(parse_gpzda(&feb29).is_ok());
+    }
 
     /// Helper to build a correctly checksummed NMEA sentence from a payload.
     fn make_nmea(payload: &str) -> String {

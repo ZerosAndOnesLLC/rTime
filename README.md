@@ -1,11 +1,11 @@
 # rTime
 
-A high-performance NTP/PTP time synchronization service written in Rust. rTime implements NTPv4 (RFC 5905) with support for NTS (Network Time Security), PTP (IEEE 1588), clock discipline, and Prometheus metrics -- all in a single, lightweight binary.
+A high-performance NTP/PTP time synchronization service written in Rust. rTime implements NTPv4 (RFC 5905), PTP (IEEE 1588), clock discipline, and Prometheus metrics -- all in a single, lightweight binary.
 
 ## Features
 
 - **NTPv4 Client & Server** -- Full NTPv4 implementation with sub-millisecond accuracy
-- **Network Time Security (NTS)** -- TLS-based authentication for NTP (RFC 8915)
+- **Network Time Security (NTS)** -- the `rtime-nts` library implements RFC 8915 record handling, cookies and AEAD; it is **not yet wired into the daemon** (see below)
 - **PTP / IEEE 1588** -- Precision Time Protocol support for LAN-level synchronization
 - **Clock Discipline** -- PI servo loop with step/slew hybrid adjustment
 - **Source Selection** -- Marzullo's algorithm with intersection and clustering
@@ -61,12 +61,16 @@ Root (or `CAP_SYS_TIME` + `CAP_NET_BIND_SERVICE`) is required to bind port 123 a
 ## Configuration
 
 rTime is configured via a TOML file. See `rtime.toml` for a complete example.
+Unknown keys are ignored but logged as warnings at startup (they are usually
+typos that leave a setting at its default), and accepted-but-unimplemented
+settings (`nts`, `clock.interface` other than `system`, PTP `udp-ipv6` /
+`p2p`) are logged as errors.
 
 ### `[general]`
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `log_level` | `"info"` | Log verbosity: `trace`, `debug`, `info`, `warn`, `error` |
+| `log_level` | `"info"` | Log verbosity: `trace`, `debug`, `info`, `warn`, `error`. Overridden by `--log-level`, which is overridden by `RUST_LOG` |
 
 ### `[clock]`
 
@@ -76,8 +80,10 @@ rTime is configured via a TOML file. See `rtime.toml` for a complete example.
 | `step_threshold_ms` | `128` | Offset threshold (ms) above which the clock is stepped instead of slewed |
 | `panic_threshold_ms` | `1000000` | Offset threshold (ms) above which the daemon refuses to adjust in steady state (safety; 1000 s, like `ntpd`) |
 | `allow_initial_step` | `true` | Permit one unrestricted step on the first measurement after start, bypassing `panic_threshold_ms` (like `ntpd -g`) |
+| `min_sources` | `2` | Agreeing sources required before the first clock correction (capped at the number of configured sources), so one reply cannot decide the initial step |
+| `initial_sync_wait_secs` | `60` | How long the first correction waits for `min_sources` before proceeding with fewer |
 | `panic_restart_after` | `8` | After this many consecutive offsets refused by the panic clamp, exit with an error so the supervisor restarts the daemon and `allow_initial_step` can recover the clock. `0` disables |
-| `interface` | `"system"` | Clock interface (`system` for standard adjtime) |
+| `interface` | `"system"` | Clock interface. Only `system` is implemented |
 
 ### `[ntp]`
 
@@ -92,8 +98,9 @@ Each source is an upstream NTP server to synchronize from:
 
 | Key | Required | Description |
 |-----|----------|-------------|
-| `address` | Yes | Host or host:port of the upstream NTP server |
-| `nts` | No | Enable NTS for this source (default `false`) |
+| `address` | Yes | `host`, `host:port`, an IPv4 literal, a bare IPv6 literal (`2001:db8::1`) or `[v6]:port`. Hostnames are resolved asynchronously with retry, re-resolved every 6 h and after repeated failures; an unresolvable source never stops the daemon |
+| `min_poll` / `max_poll` | No | Poll interval bounds as log2 seconds (defaults 4 = 16 s and 10 = 1024 s). The interval adapts between them; failures back off towards `max_poll`, and Kiss-o'-Death RATE / DENY are honoured |
+| `nts` | No | Reserved. NTS is not implemented in the daemon yet: setting `true` logs an error at startup and the source is queried with plain NTPv4 |
 
 ### `[metrics]`
 
@@ -116,20 +123,26 @@ docker build -t rtime .
 docker run -d \
   --name rtime \
   --cap-add SYS_TIME \
-  --cap-add NET_BIND_SERVICE \
   -p 123:123/udp \
-  -p 9100:9100/tcp \
   -v /path/to/rtime.toml:/etc/rtime/rtime.toml:ro \
   rtime
 ```
+
+The image ships a default config (`deploy/rtime.docker.toml`: NTP server on
+`0.0.0.0:123`, four public sources). `--cap-add SYS_TIME` lets rtime
+discipline the host clock; without it the container still starts and runs
+read-only. The health check (`rtime --server 127.0.0.1 -n 1 --healthcheck`)
+reports healthy as soon as the local NTP server answers, synchronized or not.
+`docker stop` triggers a graceful shutdown (SIGTERM is handled).
 
 The container exposes:
 
 | Port | Protocol | Service |
 |------|----------|---------|
 | 123 | UDP | NTP server |
-| 4460 | TCP | NTS-KE (when NTS is enabled) |
-| 9100 | TCP | Prometheus metrics |
+
+Metrics are bound to loopback inside the container by design; scrape them via
+a sidecar or `docker exec`.
 
 ## systemd
 
@@ -144,7 +157,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now rtime
 ```
 
-The unit file includes security hardening directives (`NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`, etc.) and grants only the capabilities required: `CAP_SYS_TIME` and `CAP_NET_BIND_SERVICE`.
+The unit file includes security hardening directives (`NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`, etc.) and grants only the capabilities required: `CAP_SYS_TIME` and `CAP_NET_BIND_SERVICE`. It uses `Type=exec` and keeps the singleton lock in `RuntimeDirectory` (`/run/rtime`). `PrivateDevices=yes` hides `/dev/ptp*` and `/dev/pps*`; see the comment in the unit for the `DeviceAllow=` lines to use with PHC/PPS hardware.
+
+rTime stops gracefully on SIGTERM or SIGINT. SIGHUP is logged and ignored (configuration reload is not supported; restart to apply changes).
 
 ## Metrics
 
