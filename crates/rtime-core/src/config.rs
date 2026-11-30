@@ -527,3 +527,202 @@ pub enum ConfigError {
     #[error("invalid config value: {0}")]
     InvalidValue(String),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(address: &str) -> NtpSourceConfig {
+        NtpSourceConfig {
+            address: address.into(),
+            nts: false,
+            min_poll: default_min_poll(),
+            max_poll: default_max_poll(),
+        }
+    }
+
+    fn assert_rejected(mutate: impl FnOnce(&mut RtimeConfig), needle: &str) {
+        let mut config = RtimeConfig::default();
+        mutate(&mut config);
+        match config.validate() {
+            Ok(()) => panic!("expected rejection containing '{needle}'"),
+            Err(ConfigError::InvalidValue(msg)) => {
+                assert!(msg.contains(needle), "'{msg}' does not mention '{needle}'")
+            }
+        }
+    }
+
+    #[test]
+    fn defaults_are_valid() {
+        RtimeConfig::default().validate().unwrap();
+        assert!(RtimeConfig::default().warnings().is_empty());
+    }
+
+    #[test]
+    fn clock_thresholds_rejected() {
+        assert_rejected(|c| c.clock.step_threshold_ms = 0.0, "step_threshold_ms");
+        assert_rejected(
+            |c| c.clock.step_threshold_ms = f64::NAN,
+            "step_threshold_ms",
+        );
+        assert_rejected(|c| c.clock.panic_threshold_ms = -1.0, "panic_threshold_ms");
+        assert_rejected(
+            |c| c.clock.panic_threshold_ms = f64::INFINITY,
+            "panic_threshold_ms",
+        );
+        assert_rejected(
+            |c| {
+                c.clock.step_threshold_ms = 500.0;
+                c.clock.panic_threshold_ms = 500.0;
+            },
+            "must be less than",
+        );
+        assert_rejected(|c| c.clock.min_sources = 0, "min_sources");
+    }
+
+    #[test]
+    fn rate_limit_rejected() {
+        assert_rejected(|c| c.ntp.rate_limit = 0.0, "rate_limit");
+        assert_rejected(|c| c.ntp.rate_limit = f64::NAN, "rate_limit");
+        assert_rejected(|c| c.ntp.rate_burst = 0, "rate_burst");
+    }
+
+    #[test]
+    fn poll_bounds_rejected() {
+        assert_rejected(
+            |c| {
+                c.ntp.sources.push(NtpSourceConfig {
+                    min_poll: -1,
+                    ..source("a")
+                })
+            },
+            "min_poll must be between",
+        );
+        assert_rejected(
+            |c| {
+                c.ntp.sources.push(NtpSourceConfig {
+                    max_poll: 18,
+                    ..source("a")
+                })
+            },
+            "max_poll must be between",
+        );
+        assert_rejected(
+            |c| {
+                c.ntp.sources.push(source("ok"));
+                c.ntp.sources.push(NtpSourceConfig {
+                    min_poll: 8,
+                    max_poll: 6,
+                    ..source("b")
+                });
+            },
+            "ntp.sources[1].min_poll must be <= max_poll",
+        );
+    }
+
+    #[test]
+    fn listen_addresses_rejected() {
+        assert_rejected(|c| c.ntp.listen = "not-an-addr".into(), "ntp.listen");
+        assert_rejected(|c| c.metrics.listen = "nope".into(), "metrics.listen");
+        assert_rejected(|c| c.management.listen = "nope".into(), "management.listen");
+        // Disabled services are not validated.
+        let mut c = RtimeConfig::default();
+        c.metrics.enabled = false;
+        c.metrics.listen = "nope".into();
+        c.management.enabled = false;
+        c.management.listen = "nope".into();
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn exposure_rules() {
+        assert_rejected(|c| c.metrics.listen = "0.0.0.0:9100".into(), "non-loopback");
+        assert_rejected(
+            |c| c.management.listen = "0.0.0.0:9200".into(),
+            "requires api_key",
+        );
+        assert_rejected(|c| c.management.api_key = Some("   ".into()), "api_key");
+        let mut c = RtimeConfig::default();
+        c.management.listen = "0.0.0.0:9200".into();
+        c.management.api_key = Some("secret".into());
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn nts_server_requires_readable_private_files() {
+        assert_rejected(
+            |c| {
+                c.ntp.nts.enabled = true;
+                c.ntp.nts.ke_listen = "bad".into();
+            },
+            "ke_listen",
+        );
+        assert_rejected(|c| c.ntp.nts.enabled = true, "nts.certificate is required");
+        assert_rejected(
+            |c| {
+                c.ntp.nts.enabled = true;
+                c.ntp.nts.certificate = Some("/nonexistent/cert.pem".into());
+                c.ntp.nts.private_key = Some("/nonexistent/key.pem".into());
+            },
+            "nts.certificate file",
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("rtime-cfg-test-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let cert = dir.join("cert.pem");
+            let key = dir.join("key.pem");
+            std::fs::write(&cert, "c").unwrap();
+            std::fs::write(&key, "k").unwrap();
+            std::fs::set_permissions(&cert, std::fs::Permissions::from_mode(0o640)).unwrap();
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let (cert_s, key_s) = (
+                cert.to_string_lossy().into_owned(),
+                key.to_string_lossy().into_owned(),
+            );
+            assert_rejected(
+                |c| {
+                    c.ntp.nts.enabled = true;
+                    c.ntp.nts.certificate = Some(cert_s.clone());
+                    c.ntp.nts.private_key = Some(key_s.clone());
+                },
+                "world-readable",
+            );
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let mut c = RtimeConfig::default();
+            c.ntp.nts.enabled = true;
+            c.ntp.nts.certificate = Some(cert_s.clone());
+            c.ntp.nts.private_key = Some(key_s.clone());
+            c.validate().unwrap();
+            assert_rejected(
+                |c| {
+                    c.ntp.nts.enabled = true;
+                    c.ntp.nts.certificate = Some(dir.to_string_lossy().into_owned());
+                    c.ntp.nts.private_key = Some(key_s.clone());
+                },
+                "not a regular file",
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn warnings_for_accepted_but_unimplemented_settings() {
+        let mut c = RtimeConfig::default();
+        c.ntp.sources.push(NtpSourceConfig {
+            nts: true,
+            ..source("nts.example")
+        });
+        c.clock.interface = "ptp0".into();
+        // PTP settings only warn when PTP is enabled.
+        c.ptp.transport = "udp-ipv6".into();
+        assert_eq!(c.warnings().len(), 2);
+        c.ptp.enabled = true;
+        c.ptp.delay_mechanism = "p2p".into();
+        let w = c.warnings();
+        assert_eq!(w.len(), 4, "{w:?}");
+        assert!(w[0].contains("nts.example") && w[0].contains("UNAUTHENTICATED"));
+    }
+}
