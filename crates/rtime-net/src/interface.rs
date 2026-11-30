@@ -266,3 +266,37 @@ mod tests {
         }
     }
 }
+
+/// Look up the first IPv4 address assigned to the named interface
+/// (via `getifaddrs`). Returns `Ok(None)` if the interface does not exist or
+/// has no IPv4 address.
+#[cfg(unix)]
+pub fn interface_ipv4(name: &str) -> std::io::Result<Option<std::net::Ipv4Addr>> {
+    let addrs = nix::ifaddrs::getifaddrs().map_err(std::io::Error::from)?;
+    Ok(addrs
+        .filter(|a| a.interface_name == name)
+        .filter_map(|a| {
+            a.address
+                .and_then(|s| s.as_sockaddr_in().map(|sin| sin.ip()))
+        })
+        .next())
+}
+
+#[cfg(all(test, unix))]
+mod ipv4_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn loopback_has_ipv4() {
+        let lo = if cfg!(target_os = "linux") {
+            "lo"
+        } else {
+            "lo0"
+        };
+        assert_eq!(
+            interface_ipv4(lo).unwrap(),
+            Some(std::net::Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(interface_ipv4("definitely-not-an-iface0").unwrap(), None);
+    }
+}

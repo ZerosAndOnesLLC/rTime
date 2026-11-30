@@ -78,6 +78,30 @@ All notable changes to this project are documented here. The format is based on
 - `rtime --server ...` exits non-zero when no query succeeded, uses a
   connected socket and a random cookie, and accepts IPv6 literals.
 
+- **PTP offsets had the wrong sign.** PTP measurements were reported as
+  slave minus master while the servo expects reference minus local, so a
+  PTP source pushed the clock further away. They are now negated (with a
+  regression test through the full exchange).
+- **PTP ignored the TAI timescale.** Grandmaster timestamps on the PTP
+  timescale are converted to UTC using the announced `currentUtcOffset`
+  (about a 37 s error before); a TAI master without a valid offset is not
+  used. LEAP61/LEAP59 map to the leap indicator, and correction fields
+  (transparent clock residence time) are applied.
+- **PTP master selection.** The BMCA now runs on every Announce and expiry
+  tick, so the node fails over to a better or surviving grandmaster and
+  drops a dead one, instead of keeping the first master forever. PTP
+  measurements expire after 30 s instead of voting forever.
+- **PTP message pairing.** Sync / Follow_Up / Delay_Resp are only accepted
+  from the current master; Follow_Up and Delay_Resp must match the
+  outstanding sequence ID (and our port), and a two-step Sync clears the
+  previous T1 so timestamps from different exchanges are never mixed.
+- **PTP rate limiting.** Packets are pre-filtered on the raw header (domain,
+  message type, Delay_Resp addressee) before counting, with separate
+  budgets per message class, so other nodes' traffic no longer starves our
+  own Sync/Follow_Up/Delay_Resp.
+- **PTP interface names are resolved** (`getifaddrs`); an unknown interface
+  is now an error instead of silently joining multicast on 0.0.0.0.
+
 ### Security
 
 - **NTS was advertised but never used by the daemon.** `nts = true` on a
@@ -98,6 +122,11 @@ All notable changes to this project are documented here. The format is based on
   instead of silently skipped.
 - Decrypted cookie plaintext (session keys) and rotated-out master keys are
   zeroized.
+
+### Added
+
+- rtime-ptp: `delay::compute_e2e_corrected` and `correction_to_nanos`.
+- rtime-net: `interface::interface_ipv4`.
 
 ### Changed (rtime-nts)
 
