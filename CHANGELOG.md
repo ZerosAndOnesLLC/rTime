@@ -55,6 +55,29 @@ All notable changes to this project are documented here. The format is based on
 - Per-measurement / per-selection log lines moved to `debug`; `info` now
   logs only synchronization changes.
 
+- **systemd unit restarted the daemon every ~90 s.** It declared
+  `Type=notify` but rtime never sends `READY=1`; it now uses `Type=exec`.
+  The unit also gains `RuntimeDirectory=rtime` (the singleton lock now
+  honours `$RUNTIME_DIRECTORY`, which was not writable before), more
+  sandboxing directives, and `DeviceAllow=` guidance for PHC/PPS.
+- **Graceful shutdown.** SIGTERM is handled (previously only SIGINT, so
+  `docker stop` waited 10 s and was SIGKILLed) and tasks are stopped in
+  order instead of dropping the daemon future. SIGHUP no longer kills the
+  daemon; it is logged and ignored.
+- **Core task supervision.** If the clock discipline or NTP server task
+  dies, the daemon exits with an error so the supervisor restarts it,
+  instead of running without a server or without discipline. An NTP server
+  bind failure (address not yet assigned at boot, port in use) is retried
+  with backoff.
+- **Docker image.** The health check could never pass (`|| exit 1` after an
+  exec-form command); it now uses the new `--healthcheck` liveness mode.
+  The image builds with `--locked`, ships a default config listening on
+  `0.0.0.0:123`, no longer exposes the unimplemented NTS-KE port, and no
+  longer fails to exec without `--cap-add SYS_TIME` (file caps are
+  permitted-only and raised at startup).
+- `rtime --server ...` exits non-zero when no query succeeded, uses a
+  connected socket and a random cookie, and accepts IPv6 literals.
+
 ### Security
 
 - **NTS was advertised but never used by the daemon.** `nts = true` on a

@@ -106,6 +106,11 @@ thiserror = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Raise file-permitted capabilities to effective at startup (container images
+# ship the binary with `+p` file caps so it still starts without them).
+caps = "0.5"
+
 [features]
 default = ["ntp", "ptp", "nts", "clock-discipline", "metrics"]
 ntp = []

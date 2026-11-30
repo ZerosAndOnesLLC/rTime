@@ -118,19 +118,26 @@ docker build -t rtime .
 docker run -d \
   --name rtime \
   --cap-add SYS_TIME \
-  --cap-add NET_BIND_SERVICE \
   -p 123:123/udp \
-  -p 9100:9100/tcp \
   -v /path/to/rtime.toml:/etc/rtime/rtime.toml:ro \
   rtime
 ```
+
+The image ships a default config (`deploy/rtime.docker.toml`: NTP server on
+`0.0.0.0:123`, four public sources). `--cap-add SYS_TIME` lets rtime
+discipline the host clock; without it the container still starts and runs
+read-only. The health check (`rtime --server 127.0.0.1 -n 1 --healthcheck`)
+reports healthy as soon as the local NTP server answers, synchronized or not.
+`docker stop` triggers a graceful shutdown (SIGTERM is handled).
 
 The container exposes:
 
 | Port | Protocol | Service |
 |------|----------|---------|
 | 123 | UDP | NTP server |
-| 9100 | TCP | Prometheus metrics |
+
+Metrics are bound to loopback inside the container by design; scrape them via
+a sidecar or `docker exec`.
 
 ## systemd
 
@@ -145,7 +152,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now rtime
 ```
 
-The unit file includes security hardening directives (`NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`, etc.) and grants only the capabilities required: `CAP_SYS_TIME` and `CAP_NET_BIND_SERVICE`.
+The unit file includes security hardening directives (`NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`, etc.) and grants only the capabilities required: `CAP_SYS_TIME` and `CAP_NET_BIND_SERVICE`. It uses `Type=exec` and keeps the singleton lock in `RuntimeDirectory` (`/run/rtime`). `PrivateDevices=yes` hides `/dev/ptp*` and `/dev/pps*`; see the comment in the unit for the `DeviceAllow=` lines to use with PHC/PPS hardware.
+
+rTime stops gracefully on SIGTERM or SIGINT. SIGHUP is logged and ignored (configuration reload is not supported; restart to apply changes).
 
 ## Metrics
 

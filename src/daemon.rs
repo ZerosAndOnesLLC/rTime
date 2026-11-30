@@ -70,6 +70,12 @@ impl Daemon {
         }
     }
 
+    /// A handle that requests a graceful shutdown when `true` is sent
+    /// (used by the signal handler in `main`).
+    pub fn shutdown_sender(&self) -> watch::Sender<bool> {
+        self.shutdown_tx.clone()
+    }
+
     /// Run the daemon. This is the main entry point that spawns all tasks
     /// and waits for shutdown.
     pub async fn run(&mut self) -> Result<()> {
@@ -251,24 +257,48 @@ impl Daemon {
             ))?;
 
             let state = Arc::clone(&server_state);
-            let shutdown = self.shutdown_rx.clone();
+            let mut shutdown = self.shutdown_rx.clone();
             let metrics_enabled = self.config.metrics.enabled;
 
             let rate_limit = self.config.ntp.rate_limit;
             let rate_burst = self.config.ntp.rate_burst;
 
+            // Bind failures (address not yet assigned at boot, port held by
+            // another daemon) are retried with backoff instead of leaving the
+            // daemon running without its server.
             let handle = tokio::spawn(async move {
-                if let Err(e) = ntp_server::run_ntp_server(
-                    listen_addr,
-                    state,
-                    shutdown,
-                    metrics_enabled,
-                    rate_limit,
-                    rate_burst,
-                )
-                .await
-                {
-                    error!("NTP server exited with error: {}", e);
+                let mut backoff = Duration::from_secs(1);
+                loop {
+                    let result = ntp_server::run_ntp_server(
+                        listen_addr,
+                        Arc::clone(&state),
+                        shutdown.clone(),
+                        metrics_enabled,
+                        rate_limit,
+                        rate_burst,
+                    )
+                    .await;
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                    match result {
+                        Ok(()) => break,
+                        Err(e) => {
+                            error!(
+                                "NTP server failed: {:#}; retrying in {}s",
+                                e,
+                                backoff.as_secs()
+                            );
+                            tokio::select! {
+                                _ = tokio::time::sleep(backoff) => {}
+                                _ = shutdown.changed() => {}
+                            }
+                            if *shutdown.borrow() {
+                                break;
+                            }
+                            backoff = (backoff * 2).min(Duration::from_secs(60));
+                        }
+                    }
                 }
             });
 
@@ -347,17 +377,39 @@ impl Daemon {
         // when all client tasks have exited (channel closes).
         drop(self.measurement_tx.take());
 
-        // Run the selection loop in the current task.
+        // Run the selection loop in the current task while supervising the
+        // core tasks: if the clock discipline or the NTP server task dies
+        // unexpectedly (panic), stop the daemon with an error so the service
+        // supervisor restarts it instead of running half-broken.
         let metrics_enabled = self.config.metrics.enabled;
         let daemon_status = Arc::clone(&self.daemon_status);
         let ready = Arc::clone(&self.ready);
-        self.run_selection_loop(
-            Arc::clone(&server_state),
-            metrics_enabled,
-            daemon_status,
-            ready,
-        )
-        .await;
+        let mut discipline_handle = discipline_handle;
+        let mut server_handle = server_handle;
+        {
+            let selection = self.run_selection_loop(
+                Arc::clone(&server_state),
+                metrics_enabled,
+                daemon_status,
+                ready,
+            );
+            tokio::pin!(selection);
+            tokio::select! {
+                _ = &mut selection => {}
+                res = join_optional(&mut discipline_handle) => {
+                    discipline_handle = None;
+                    if let Err(e) = res {
+                        set_fatal(&fatal, format!("clock discipline task died: {e}"));
+                    }
+                }
+                res = join_optional(&mut server_handle) => {
+                    server_handle = None;
+                    if let Err(e) = res {
+                        set_fatal(&fatal, format!("NTP server task died: {e}"));
+                    }
+                }
+            }
+        }
 
         // Signal shutdown to all tasks.
         let _ = self.shutdown_tx.send(true);
@@ -587,6 +639,24 @@ impl Daemon {
                     .collect();
             }
         }
+    }
+}
+
+/// Await an optional task handle; pending forever when there is none.
+async fn join_optional(
+    handle: &mut Option<tokio::task::JoinHandle<()>>,
+) -> Result<(), tokio::task::JoinError> {
+    match handle.as_mut() {
+        Some(h) => h.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Record a fatal error (first one wins) so `run` returns it.
+fn set_fatal(fatal: &std::sync::Mutex<Option<String>>, reason: String) {
+    error!("{}", reason);
+    if let Ok(mut slot) = fatal.lock() {
+        slot.get_or_insert(reason);
     }
 }
 

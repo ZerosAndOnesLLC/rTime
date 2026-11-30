@@ -53,59 +53,131 @@ struct Cli {
     /// Output logs as JSON (structured logging)
     #[arg(long)]
     json_log: bool,
+
+    /// With --server: liveness check. Exit 0 if the server answers at all,
+    /// even while it is unsynchronized (stratum 16). Used by container
+    /// health checks.
+    #[arg(long, requires = "server")]
+    healthcheck: bool,
 }
 
 fn resolve_server(server: &str) -> Result<SocketAddr> {
-    // If no port specified, append default NTP port
-    let addr_str = if server.contains(':') {
-        server.to_string()
-    } else {
-        format!("{}:123", server)
-    };
-
-    addr_str
+    let spec = ntp_client::parse_source_spec(server)?;
+    (spec.host.as_str(), spec.port)
         .to_socket_addrs()
         .context("failed to resolve server address")?
         .next()
         .context("no addresses found for server")
 }
 
-fn query_ntp_server(addr: SocketAddr) -> Result<client::NtpResult> {
-    let socket = UdpSocket::bind("0.0.0.0:0").context("failed to bind UDP socket")?;
+/// One synchronous NTP exchange. With `liveness_only`, any well-formed reply
+/// echoing our cookie counts, including an unsynchronized server's.
+fn query_ntp_server(addr: SocketAddr, liveness_only: bool) -> Result<client::NtpResult> {
+    let bind: SocketAddr = if addr.is_ipv6() {
+        "[::]:0".parse()?
+    } else {
+        "0.0.0.0:0".parse()?
+    };
+    let socket = UdpSocket::bind(bind).context("failed to bind UDP socket")?;
+    socket
+        .connect(addr)
+        .context("failed to connect UDP socket")?;
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .context("failed to set socket timeout")?;
 
-    // Use a random-ish cookie (actual transmit time) for origin matching
-    let cookie = NtpTimestamp::now();
-    let request = client::build_request(cookie);
-    let request_bytes = request.serialize();
+    // Random cookie: unpredictable, and does not leak the local clock.
+    let cookie = NtpTimestamp::from_raw(rand::random::<u64>());
+    let request_bytes = client::build_request(cookie).serialize();
 
-    // Record T1 just before sending
     let t1 = NtpTimestamp::now();
     socket
-        .send_to(&request_bytes, addr)
+        .send(&request_bytes)
         .context("failed to send NTP request")?;
 
-    // Receive response
     let mut buf = [0u8; 512];
-    let (len, _from) = socket
-        .recv_from(&mut buf)
-        .context("failed to receive NTP response (timeout?)")?;
+    loop {
+        let len = socket
+            .recv(&mut buf)
+            .context("failed to receive NTP response (timeout?)")?;
+        let t4 = NtpTimestamp::now();
 
-    // Record T4 immediately after receiving
-    let t4 = NtpTimestamp::now();
-
-    if len < NTP_HEADER_SIZE {
-        bail!("response too short: {} bytes", len);
+        if len < NTP_HEADER_SIZE {
+            continue;
+        }
+        let Ok(response) = NtpPacket::parse(&buf[..len]) else {
+            continue;
+        };
+        match client::process_response(&response, t1, t4, cookie) {
+            Ok(result) => return Ok(result),
+            Err(client::ClientError::OriginMismatch) => continue,
+            Err(client::ClientError::Unsynchronized(..)) if liveness_only => {
+                return Ok(client::NtpResult {
+                    offset: rtime_core::timestamp::NtpDuration::ZERO,
+                    delay: rtime_core::timestamp::NtpDuration::between(t1, t4),
+                    stratum: response.stratum,
+                    leap_indicator: response.leap_indicator,
+                    root_delay: rtime_core::timestamp::NtpDuration::ZERO,
+                    root_dispersion: rtime_core::timestamp::NtpDuration::ZERO,
+                    reference_id: response.reference_id,
+                    precision: response.precision,
+                });
+            }
+            Err(e) => return Err(e).context("failed to process response"),
+        }
     }
-
-    let response = NtpPacket::parse(&buf[..len]).context("failed to parse NTP response")?;
-    let result = client::process_response(&response, t1, t4, cookie)
-        .context("failed to process response")?;
-
-    Ok(result)
 }
+
+/// Raise capabilities granted as file-permitted (`setcap ...+p`) to
+/// effective. Container images ship the binary that way so it still starts
+/// when the runtime does not grant `CAP_SYS_TIME` (it then runs read-only).
+#[cfg(target_os = "linux")]
+fn raise_capabilities() {
+    use caps::{CapSet, Capability};
+    for cap in [Capability::CAP_SYS_TIME, Capability::CAP_NET_BIND_SERVICE] {
+        let permitted = caps::has_cap(None, CapSet::Permitted, cap).unwrap_or(false);
+        let effective = caps::has_cap(None, CapSet::Effective, cap).unwrap_or(false);
+        if permitted
+            && !effective
+            && let Err(e) = caps::raise(None, CapSet::Effective, cap)
+        {
+            tracing::warn!("Could not raise {}: {}", cap, e);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn raise_capabilities() {}
+
+/// Resolve when the process is asked to stop: SIGTERM or SIGINT. SIGHUP is
+/// logged and ignored (configuration reload is not supported; restart to
+/// apply changes) instead of killing the daemon.
+#[cfg(unix)]
+async fn shutdown_signal() -> &'static str {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).ok();
+    let mut hup = signal(SignalKind::hangup()).ok();
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => return "SIGINT",
+            Some(()) = async { match term.as_mut() { Some(s) => s.recv().await, None => std::future::pending().await } } => {
+                return "SIGTERM";
+            }
+            Some(()) = async { match hup.as_mut() { Some(s) => s.recv().await, None => std::future::pending().await } } => {
+                info!("Received SIGHUP: configuration reload is not supported; restart rtime to apply changes");
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn shutdown_signal() -> &'static str {
+    let _ = tokio::signal::ctrl_c().await;
+    "Ctrl+C"
+}
+
+/// How long to wait for tasks to stop after a shutdown signal.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// Load the rTime configuration from a TOML file.
 /// Returns a default config if the file does not exist.
@@ -145,9 +217,11 @@ async fn main() -> Result<()> {
         tracing_subscriber::fmt().with_env_filter(env_filter).init();
     }
 
+    raise_capabilities();
+
     if let Some(server) = &cli.server {
         // Single-query mode: query a specific NTP server.
-        run_single_query(server, cli.count).await
+        run_single_query(server, cli.count, cli.healthcheck).await
     } else {
         // Refuse to start when another instance actually holds the lock;
         // warn and continue when the lockfile path isn't writable.
@@ -196,22 +270,31 @@ async fn main() -> Result<()> {
         );
 
         let mut daemon = daemon::Daemon::new(config);
+        let shutdown_tx = daemon.shutdown_sender();
 
-        // Set up graceful shutdown on Ctrl+C.
+        // Graceful shutdown: on SIGTERM/SIGINT ask every task to stop and let
+        // `run` finish (bounded by SHUTDOWN_GRACE) instead of dropping it.
+        let run = daemon.run();
+        tokio::pin!(run);
         tokio::select! {
-            result = daemon.run() => {
-                result
-            }
-            _ = tokio::signal::ctrl_c() => {
-                info!("Received Ctrl+C, shutting down");
-                Ok(())
+            result = &mut run => result,
+            signal = shutdown_signal() => {
+                info!("Received {}, shutting down", signal);
+                let _ = shutdown_tx.send(true);
+                match tokio::time::timeout(SHUTDOWN_GRACE, &mut run).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        error!("Tasks did not stop within {}s; exiting", SHUTDOWN_GRACE.as_secs());
+                        Ok(())
+                    }
+                }
             }
         }
     }
 }
 
 /// Run the single-query mode against a specific NTP server.
-async fn run_single_query(server: &str, count: u32) -> Result<()> {
+async fn run_single_query(server: &str, count: u32, liveness_only: bool) -> Result<()> {
     let addr = resolve_server(server)?;
     info!("Querying NTP server: {} ({})", server, addr);
 
@@ -219,7 +302,10 @@ async fn run_single_query(server: &str, count: u32) -> Result<()> {
     let mut delays = Vec::new();
 
     for i in 0..count {
-        match query_ntp_server(addr) {
+        let query = tokio::task::spawn_blocking(move || query_ntp_server(addr, liveness_only))
+            .await
+            .context("query task failed")?;
+        match query {
             Ok(result) => {
                 let offset_ms = result.offset.to_millis_f64();
                 let delay_ms = result.delay.to_millis_f64();
@@ -271,5 +357,8 @@ async fn run_single_query(server: &str, count: u32) -> Result<()> {
         );
     }
 
+    if offsets.is_empty() {
+        bail!("no successful responses from {}", server);
+    }
     Ok(())
 }
