@@ -3,6 +3,30 @@ use std::net::SocketAddr;
 use rtime_core::timestamp::NtpTimestamp;
 use tokio::net::UdpSocket;
 
+/// Bind a non-blocking UDP socket with the requested kernel buffer sizes.
+///
+/// Larger receive buffers absorb bursts of synchronized client polls (the
+/// FreeBSD default `net.inet.udp.recvspace` holds only a few hundred
+/// packets). The kernel may clamp the request (`kern.ipc.maxsockbuf` /
+/// `net.core.rmem_max`); the sizes actually granted are returned so callers
+/// can log them. Buffer-size failures are not fatal.
+pub fn bind_udp(
+    addr: SocketAddr,
+    recv_buffer: usize,
+    send_buffer: usize,
+) -> std::io::Result<(std::net::UdpSocket, usize, usize)> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    let _ = socket.set_recv_buffer_size(recv_buffer);
+    let _ = socket.set_send_buffer_size(send_buffer);
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    let granted_recv = socket.recv_buffer_size().unwrap_or(0);
+    let granted_send = socket.send_buffer_size().unwrap_or(0);
+    Ok((socket.into(), granted_recv, granted_send))
+}
+
 /// Timestamping mode currently active on the socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimestampMode {

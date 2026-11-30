@@ -102,6 +102,21 @@ All notable changes to this project are documented here. The format is based on
 - **PTP interface names are resolved** (`getifaddrs`); an unknown interface
   is now an error instead of silently joining multicast on 0.0.0.0.
 
+- **Rate limiter could lock out every new client.** The per-IP table was
+  capped at 100k entries and refused any unseen IP once full; ~170 pps of
+  spoofed sources kept it full indefinitely. It is now a fixed-size (1 MiB)
+  keyed-hash table with eviction: memory is bounded, the table can never
+  "fill", and spoofed floods cannot deny service to new clients. IPv6
+  clients are limited per /64. KoD RATE is still only sent to clients we
+  have answered before (no reflection).
+- The NTP server socket requests 2 MiB receive / 1 MiB send buffers (the
+  granted sizes are logged), so bursts of synchronized client polls are not
+  dropped by the kernel (FreeBSD's default holds only a few hundred).
+- The server no longer holds the state lock across `send_to().await`, no
+  longer allocates an error per dropped junk packet, backs off on
+  persistent receive errors instead of spinning, and the hot-path packet
+  counters use cached metric handles.
+
 ### Security
 
 - **NTS was advertised but never used by the daemon.** `nts = true` on a
@@ -125,6 +140,7 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- rtime-net: `udp::bind_udp` (UDP bind with kernel buffer sizes).
 - rtime-ptp: `delay::compute_e2e_corrected` and `correction_to_nanos`.
 - rtime-net: `interface::interface_ipv4`.
 

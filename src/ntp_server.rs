@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
@@ -16,76 +15,100 @@ use rtime_ntp::server::{ServerState, build_response, validate_request};
 
 // ─── Rate limiter ──────────────────────────────────────────────────────────
 
-/// Per-token-bucket state for rate limiting.
-struct TokenBucket {
-    tokens: f64,
-    last_update: Instant,
+/// Number of rate-limiter slots (power of two). Memory is fixed at
+/// `RATE_LIMITER_SLOTS * size_of::<Slot>()` (~1 MiB) no matter how many
+/// (possibly spoofed) sources send to us.
+const RATE_LIMITER_SLOTS: usize = 1 << 16;
+
+/// One token bucket, tagged with the hash of the client prefix that owns it.
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    tag: u64,
+    tokens: f32,
+    /// Milliseconds since the limiter was created (0 = never used).
+    last_ms: u32,
 }
 
-/// Maximum number of tracked IPs in the rate limiter to prevent OOM from
-/// spoofed source IPs (UDP source addresses are trivially spoofable).
-const MAX_RATE_LIMITER_BUCKETS: usize = 100_000;
-
-/// Simple per-IP rate limiter using the token bucket algorithm.
+/// Per-client token-bucket rate limiter in a fixed-size, keyed-hash table
+/// (in the spirit of chrony's client log).
+///
+/// - Clients are keyed by IPv4 address or IPv6 /64, so one host cannot mint
+///   unlimited keys from its prefix.
+/// - The hash is keyed with a per-process random key, so an attacker cannot
+///   aim spoofed sources at a victim's slot.
+/// - A client whose slot is taken by someone else simply gets a fresh
+///   bucket (eviction): the table can never fill up and lock new clients
+///   out, which a spoofed-source flood could do to the previous
+///   bounded-`HashMap` design. Real abusers still exhaust their bucket.
 struct RateLimiter {
-    buckets: HashMap<IpAddr, TokenBucket>,
-    max_rate: f64, // tokens per second
-    burst: u32,    // max burst size
+    slots: Box<[Slot]>,
+    hasher: std::collections::hash_map::RandomState,
+    max_rate: f32,
+    burst: f32,
+    epoch: Instant,
+}
+
+/// Result of a rate-limit check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RateDecision {
+    Allow,
+    /// Over the limit. `known` is true when the client already owned its
+    /// slot, i.e. we have answered it before; only those get a KoD so the
+    /// server cannot be used to reflect at spoofed addresses.
+    Limit {
+        known: bool,
+    },
 }
 
 impl RateLimiter {
     fn new(max_rate: f64, burst: u32) -> Self {
         Self {
-            buckets: HashMap::new(),
-            max_rate,
-            burst,
+            slots: vec![Slot::default(); RATE_LIMITER_SLOTS].into_boxed_slice(),
+            hasher: std::collections::hash_map::RandomState::new(),
+            max_rate: max_rate as f32,
+            burst: burst as f32,
+            epoch: Instant::now(),
         }
     }
 
-    /// Returns `true` if the IP has an existing rate-limiter bucket (i.e.,
-    /// we have seen at least one successful request from this IP).
-    fn is_known(&self, ip: &IpAddr) -> bool {
-        self.buckets.contains_key(ip)
+    /// The rate-limited identity of a client: the IPv4 address, or the /64
+    /// of an IPv6 address (IPv4-mapped IPv6 is treated as IPv4).
+    fn client_key(ip: IpAddr) -> u128 {
+        match ip {
+            IpAddr::V4(v4) => u128::from(u32::from(v4)),
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => u128::from(u32::from(v4)),
+                None => (u128::from(v6) >> 64 << 64) | 1,
+            },
+        }
     }
 
-    /// Check whether the given IP is allowed to send a request right now.
-    /// Returns `true` if the request is allowed, `false` if rate-limited.
-    fn allow(&mut self, ip: IpAddr) -> bool {
-        let now = Instant::now();
-        let burst = self.burst as f64;
-        let max_rate = self.max_rate;
+    fn check(&mut self, ip: IpAddr, now: Instant) -> RateDecision {
+        use std::hash::BuildHasher;
+        let hash = self.hasher.hash_one(Self::client_key(ip));
+        let tag = hash | 1; // never 0, so an unused slot cannot match
+        let now_ms = (now.saturating_duration_since(self.epoch).as_millis() as u32).max(1);
+        let slot = &mut self.slots[(hash as usize) & (RATE_LIMITER_SLOTS - 1)];
 
-        // Prevent unbounded growth from spoofed source IPs.
-        // If we've hit the cap and this is a new IP, rate-limit it.
-        if self.buckets.len() >= MAX_RATE_LIMITER_BUCKETS && !self.buckets.contains_key(&ip) {
-            return false;
-        }
-
-        let bucket = self.buckets.entry(ip).or_insert_with(|| TokenBucket {
-            tokens: burst,
-            last_update: now,
-        });
-
-        // Refill tokens based on elapsed time.
-        let elapsed = now
-            .checked_duration_since(bucket.last_update)
-            .unwrap_or_default()
-            .as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * max_rate).min(burst);
-        bucket.last_update = now;
-
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            true
+        let known = slot.tag == tag && slot.last_ms != 0;
+        if !known {
+            *slot = Slot {
+                tag,
+                tokens: self.burst,
+                last_ms: now_ms,
+            };
         } else {
-            false
+            let elapsed = now_ms.wrapping_sub(slot.last_ms) as f32 / 1000.0;
+            slot.tokens = (slot.tokens + elapsed * self.max_rate).min(self.burst);
+            slot.last_ms = now_ms;
         }
-    }
 
-    /// Remove stale buckets that have not been updated since `older_than`.
-    fn cleanup(&mut self, older_than: Instant) {
-        self.buckets
-            .retain(|_, bucket| bucket.last_update > older_than);
+        if slot.tokens >= 1.0 {
+            slot.tokens -= 1.0;
+            RateDecision::Allow
+        } else {
+            RateDecision::Limit { known }
+        }
     }
 }
 
@@ -113,11 +136,9 @@ fn build_kod_rate_response(request: &NtpPacket, receive_ts: NtpTimestamp) -> Ntp
 
 // ─── NTP server ────────────────────────────────────────────────────────────
 
-/// How often to purge stale rate-limiter buckets (seconds).
-const CLEANUP_INTERVAL_SECS: u64 = 300;
-
-/// Buckets older than this many seconds are removed during cleanup.
-const BUCKET_MAX_AGE_SECS: u64 = 600;
+/// Requested socket buffer sizes for the server socket.
+const SERVER_RECV_BUFFER: usize = 2 * 1024 * 1024;
+const SERVER_SEND_BUFFER: usize = 1024 * 1024;
 
 /// Run the async NTP server task.
 ///
@@ -140,22 +161,20 @@ pub async fn run_ntp_server(
     rate_limit: f64,
     rate_burst: u32,
 ) -> Result<()> {
-    let socket = UdpSocket::bind(listen_addr).await.context(format!(
-        "failed to bind NTP server socket on {}",
-        listen_addr
-    ))?;
+    let (std_socket, granted_recv, granted_send) =
+        rtime_net::udp::bind_udp(listen_addr, SERVER_RECV_BUFFER, SERVER_SEND_BUFFER)
+            .with_context(|| format!("failed to bind NTP server socket on {listen_addr}"))?;
+    let socket = UdpSocket::from_std(std_socket)
+        .with_context(|| format!("failed to register NTP server socket on {listen_addr}"))?;
 
     info!(
-        "NTP server listening on {} (rate_limit={}/s, burst={})",
-        listen_addr, rate_limit, rate_burst
+        "NTP server listening on {} (rate_limit={}/s, burst={}, rcvbuf={}, sndbuf={})",
+        listen_addr, rate_limit, rate_burst, granted_recv, granted_send
     );
 
     let mut buf = [0u8; 512];
     let mut rate_limiter = RateLimiter::new(rate_limit, rate_burst);
-    let mut cleanup_interval =
-        tokio::time::interval(tokio::time::Duration::from_secs(CLEANUP_INTERVAL_SECS));
-    // The first tick completes immediately -- consume it.
-    cleanup_interval.tick().await;
+    let mut consecutive_recv_errors: u32 = 0;
 
     loop {
         tokio::select! {
@@ -170,24 +189,23 @@ pub async fn run_ntp_server(
                             instruments::increment_ntp_packets_received();
                         }
 
-                        // Per-IP rate limiting check.
-                        // Remember whether we've seen this IP before *before*
-                        // allow() potentially creates a new bucket for it.
-                        let known_ip = rate_limiter.is_known(&client_addr.ip());
-                        if !rate_limiter.allow(client_addr.ip()) {
+                        // Per-client rate limiting.
+                        if let RateDecision::Limit { known } =
+                            rate_limiter.check(client_addr.ip(), Instant::now())
+                        {
                             debug!("Rate-limiting client {}", client_addr);
                             if metrics_enabled {
                                 instruments::increment_ntp_rate_limited();
                             }
 
-                            // Only send KoD RATE to IPs that already had a
-                            // bucket (i.e., previously seen clients). Silently
-                            // drop packets from unknown IPs to avoid being used
-                            // as a reflected amplification vector via spoofed
-                            // source addresses.
-                            if known_ip
+                            // Only send KoD RATE to clients we have answered
+                            // before. Silently drop packets from new sources
+                            // so spoofed addresses cannot use us as a
+                            // reflector.
+                            if known
                                 && len >= NTP_HEADER_SIZE
                                 && let Ok(request) = NtpPacket::parse(&buf[..len])
+                                && request.mode == NtpMode::Client
                             {
                                 let kod = build_kod_rate_response(&request, receive_ts);
                                 let _ = socket.send_to(&kod.serialize(), client_addr).await;
@@ -195,12 +213,14 @@ pub async fn run_ntp_server(
                             continue;
                         }
 
+                        // Copy the state out so no lock is held across the send.
+                        let state = *server_state.read().await;
                         match handle_request(
                             &socket,
                             &buf[..len],
                             client_addr,
                             receive_ts,
-                            &server_state,
+                            &state,
                         ).await {
                             Ok(()) => {
                                 // Record outgoing packet metric.
@@ -217,19 +237,19 @@ pub async fn run_ntp_server(
                         }
                     }
                     Err(e) => {
-                        // Log but don't crash on transient socket errors.
-                        warn!("NTP server recv error: {}", e);
+                        // Transient socket errors must not crash the server,
+                        // but a persistent one must not spin a core either.
+                        consecutive_recv_errors = consecutive_recv_errors.saturating_add(1);
+                        if consecutive_recv_errors == 1 || consecutive_recv_errors.is_power_of_two() {
+                            warn!("NTP server recv error ({} in a row): {}", consecutive_recv_errors, e);
+                        }
+                        if consecutive_recv_errors > 8 {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                        continue;
                     }
                 }
-            }
-            _ = cleanup_interval.tick() => {
-                let cutoff = Instant::now() - std::time::Duration::from_secs(BUCKET_MAX_AGE_SECS);
-                let before = rate_limiter.buckets.len();
-                rate_limiter.cleanup(cutoff);
-                let removed = before - rate_limiter.buckets.len();
-                if removed > 0 {
-                    debug!("Rate limiter cleanup: removed {} stale buckets", removed);
-                }
+                consecutive_recv_errors = 0;
             }
             result = shutdown.changed() => {
                 if result.is_ok() && *shutdown.borrow() {
@@ -243,40 +263,48 @@ pub async fn run_ntp_server(
     Ok(())
 }
 
+/// Why a request was dropped (cheap, allocation-free: junk packets are the
+/// common case under attack).
+#[derive(Debug)]
+enum DropReason {
+    TooShort,
+    Unparseable,
+    Invalid,
+    Send(std::io::ErrorKind),
+}
+
+impl std::fmt::Display for DropReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooShort => f.write_str("packet too short"),
+            Self::Unparseable => f.write_str("unparseable packet"),
+            Self::Invalid => f.write_str("invalid request"),
+            Self::Send(kind) => write!(f, "send failed: {kind}"),
+        }
+    }
+}
+
 /// Handle a single incoming NTP request.
 async fn handle_request(
     socket: &UdpSocket,
     data: &[u8],
     client_addr: SocketAddr,
     receive_ts: NtpTimestamp,
-    server_state: &Arc<RwLock<ServerState>>,
-) -> Result<()> {
+    state: &ServerState,
+) -> Result<(), DropReason> {
     if data.len() < NTP_HEADER_SIZE {
-        anyhow::bail!("packet too short: {} bytes", data.len());
+        return Err(DropReason::TooShort);
     }
+    let request = NtpPacket::parse(data).map_err(|_| DropReason::Unparseable)?;
+    validate_request(&request).map_err(|_| DropReason::Invalid)?;
 
-    let request = NtpPacket::parse(data).context("failed to parse NTP request")?;
-
-    validate_request(&request).context("invalid NTP request")?;
-
-    // Read current server state.
-    let state = server_state.read().await;
-
-    // Build response with current transmit timestamp.
+    // Take T3 as late as possible.
     let transmit_ts = NtpTimestamp::now();
-    let response = build_response(&request, receive_ts, transmit_ts, &state);
-
-    let response_bytes = response.serialize();
+    let response = build_response(&request, receive_ts, transmit_ts, state);
     socket
-        .send_to(&response_bytes, client_addr)
+        .send_to(&response.serialize(), client_addr)
         .await
-        .context("failed to send NTP response")?;
-
-    debug!(
-        "Responded to {} (stratum={}, ref_id=0x{:08x})",
-        client_addr, state.stratum, state.reference_id,
-    );
-
+        .map_err(|e| DropReason::Send(e.kind()))?;
     Ok(())
 }
 
@@ -284,56 +312,80 @@ async fn handle_request(
 mod tests {
     use super::*;
 
-    #[test]
-    fn rate_limiter_allows_within_burst() {
-        let mut rl = RateLimiter::new(10.0, 5);
-        let ip: IpAddr = "127.0.0.1".parse().unwrap();
-
-        // Should allow up to burst count immediately.
-        for _ in 0..5 {
-            assert!(rl.allow(ip));
-        }
+    fn allow(rl: &mut RateLimiter, ip: &str, now: Instant) -> bool {
+        rl.check(ip.parse().unwrap(), now) == RateDecision::Allow
     }
 
     #[test]
-    fn rate_limiter_blocks_after_burst() {
+    fn rate_limiter_allows_within_burst_then_limits() {
         let mut rl = RateLimiter::new(10.0, 3);
-        let ip: IpAddr = "127.0.0.1".parse().unwrap();
-
-        // Exhaust burst.
+        let now = Instant::now();
         for _ in 0..3 {
-            assert!(rl.allow(ip));
+            assert!(allow(&mut rl, "127.0.0.1", now));
         }
+        assert_eq!(
+            rl.check("127.0.0.1".parse().unwrap(), now),
+            RateDecision::Limit { known: true }
+        );
+    }
 
-        // Next request should be blocked.
-        assert!(!rl.allow(ip));
+    #[test]
+    fn rate_limiter_refills() {
+        let mut rl = RateLimiter::new(10.0, 1);
+        let now = Instant::now();
+        assert!(allow(&mut rl, "10.0.0.1", now));
+        assert!(!allow(&mut rl, "10.0.0.1", now));
+        assert!(allow(
+            &mut rl,
+            "10.0.0.1",
+            now + std::time::Duration::from_millis(150)
+        ));
     }
 
     #[test]
     fn rate_limiter_independent_ips() {
         let mut rl = RateLimiter::new(10.0, 2);
-        let ip1: IpAddr = "10.0.0.1".parse().unwrap();
-        let ip2: IpAddr = "10.0.0.2".parse().unwrap();
+        let now = Instant::now();
+        assert!(allow(&mut rl, "10.0.0.1", now));
+        assert!(allow(&mut rl, "10.0.0.1", now));
+        assert!(!allow(&mut rl, "10.0.0.1", now));
+        assert!(allow(&mut rl, "10.0.0.2", now));
+    }
 
-        // Exhaust ip1 burst.
-        assert!(rl.allow(ip1));
-        assert!(rl.allow(ip1));
-        assert!(!rl.allow(ip1));
-
-        // ip2 should still be allowed.
-        assert!(rl.allow(ip2));
+    /// Regression: a spoofed-source flood larger than the table must never
+    /// lock out a new legitimate client (the old design dropped every new IP
+    /// once 100k entries existed).
+    #[test]
+    fn spoofed_flood_cannot_lock_out_new_clients() {
+        let mut rl = RateLimiter::new(16.0, 32);
+        let now = Instant::now();
+        for i in 0..(RATE_LIMITER_SLOTS as u32 * 2) {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+            rl.check(ip, now);
+        }
+        assert!(allow(&mut rl, "192.0.2.77", now));
     }
 
     #[test]
-    fn rate_limiter_cleanup() {
-        let mut rl = RateLimiter::new(10.0, 5);
-        let ip: IpAddr = "10.0.0.1".parse().unwrap();
-        rl.allow(ip);
-        assert_eq!(rl.buckets.len(), 1);
+    fn ipv6_is_limited_per_64() {
+        let mut rl = RateLimiter::new(1.0, 2);
+        let now = Instant::now();
+        assert!(allow(&mut rl, "2001:db8:1:2::1", now));
+        assert!(allow(&mut rl, "2001:db8:1:2::ffff", now));
+        // Third address in the same /64 shares the bucket.
+        assert!(!allow(&mut rl, "2001:db8:1:2:dead:beef::9", now));
+        // A different /64 is independent.
+        assert!(allow(&mut rl, "2001:db8:1:3::1", now));
+    }
 
-        // Cleanup with a cutoff in the future should remove the bucket.
-        rl.cleanup(Instant::now() + std::time::Duration::from_secs(1));
-        assert!(rl.buckets.is_empty());
+    #[test]
+    fn first_packet_from_new_source_is_not_known() {
+        let mut rl = RateLimiter::new(1.0, 0);
+        let now = Instant::now();
+        assert_eq!(
+            rl.check("198.51.100.1".parse().unwrap(), now),
+            RateDecision::Limit { known: false }
+        );
     }
 
     #[test]

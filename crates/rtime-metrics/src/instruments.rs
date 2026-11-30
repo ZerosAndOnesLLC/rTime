@@ -4,7 +4,21 @@
 //! values. If no metrics recorder is installed (e.g., metrics are disabled), the
 //! calls are effectively no-ops.
 
-use metrics::{counter, gauge};
+use std::sync::LazyLock;
+
+use metrics::{Counter, counter, gauge};
+
+// Hot-path counter handles, resolved once on first use instead of a registry
+// lookup per packet. They are first used only after the daemon has installed
+// the recorder (the exporter is created before any packet task starts).
+static NTP_PACKETS_SENT: LazyLock<Counter> =
+    LazyLock::new(|| counter!("rtime_ntp_packets_sent_total"));
+static NTP_PACKETS_RECEIVED: LazyLock<Counter> =
+    LazyLock::new(|| counter!("rtime_ntp_packets_received_total"));
+static NTP_PACKETS_DROPPED: LazyLock<Counter> =
+    LazyLock::new(|| counter!("rtime_ntp_packets_dropped_total"));
+static NTP_RATE_LIMITED: LazyLock<Counter> =
+    LazyLock::new(|| counter!("rtime_ntp_rate_limited_total"));
 
 // ─── Clock state ────────────────────────────────────────────────────────────
 
@@ -44,22 +58,22 @@ pub fn record_ntp_source_delay(peer: &str, delay_seconds: f64) {
 
 /// Increment the count of NTP packets sent.
 pub fn increment_ntp_packets_sent() {
-    counter!("rtime_ntp_packets_sent_total").increment(1);
+    NTP_PACKETS_SENT.increment(1);
 }
 
 /// Increment the count of NTP packets received.
 pub fn increment_ntp_packets_received() {
-    counter!("rtime_ntp_packets_received_total").increment(1);
+    NTP_PACKETS_RECEIVED.increment(1);
 }
 
 /// Increment the count of NTP packets dropped (invalid, timeout, etc.).
 pub fn increment_ntp_packets_dropped() {
-    counter!("rtime_ntp_packets_dropped_total").increment(1);
+    NTP_PACKETS_DROPPED.increment(1);
 }
 
 /// Increment the count of NTP requests that were rate-limited (KoD RATE sent).
 pub fn increment_ntp_rate_limited() {
-    counter!("rtime_ntp_rate_limited_total").increment(1);
+    NTP_RATE_LIMITED.increment(1);
 }
 
 // ─── Selection ─────────────────────────────────────────────────────────────
