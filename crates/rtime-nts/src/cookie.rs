@@ -28,7 +28,7 @@ use aes_siv::Nonce;
 use aes_siv::aead::{Aead, KeyInit, Payload};
 use rand::Rng;
 use sha2::{Digest, Sha256};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{AEAD_AES_SIV_CMAC_256_KEYLEN, NtsError};
 
@@ -199,7 +199,8 @@ impl CookieJar {
         }
 
         // Select decryption key based on key_id instead of blindly trying both.
-        let plaintext = if key_id == self.current_key_id {
+        // Plaintext holds session keys: wipe it when it goes out of scope.
+        let plaintext = Zeroizing::new(if key_id == self.current_key_id {
             decrypt_cookie_data(&self.current_key, nonce, ciphertext)?
         } else if self.previous_key_id == Some(key_id) {
             if let Some(ref prev_key) = self.previous_key {
@@ -214,7 +215,7 @@ impl CookieJar {
                 "unknown key_id: {}",
                 key_id
             )));
-        };
+        });
 
         // Parse plaintext: algorithm (2B) + created_at (8B) + c2s_key + s2c_key
         if plaintext.len() < 10 {
@@ -278,6 +279,9 @@ impl CookieJar {
 
     /// Rotate the master key. The current key becomes the previous key.
     pub fn rotate_key(&mut self, new_key: [u8; AEAD_AES_SIV_CMAC_256_KEYLEN]) {
+        if let Some(old) = self.previous_key.as_mut() {
+            old.zeroize();
+        }
         self.previous_key = Some(self.current_key);
         self.previous_key_id = Some(self.current_key_id);
         self.current_key = new_key;

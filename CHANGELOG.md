@@ -55,7 +55,35 @@ All notable changes to this project are documented here. The format is based on
 - Per-measurement / per-selection log lines moved to `debug`; `info` now
   logs only synchronization changes.
 
+### Security
+
+- **NTS was advertised but never used by the daemon.** `nts = true` on a
+  source (set in the old sample `rtime.toml`) silently ran plain,
+  unauthenticated NTPv4, and `[ntp.nts] enabled = true` started no NTS-KE
+  listener. Both now log an error at startup on every start; the sample
+  config and README no longer claim NTS support. The options are still
+  accepted so existing configs keep starting.
+- rtime-nts AEAD now uses the RFC 8915 §5.6 / RFC 5297 layout (associated
+  data, then the nonce as the final S2V component), matching the standard
+  `AEAD_AES_SIV_CMAC_256` interface used by other NTS implementations.
+  Previously nonce and AAD were concatenated into one component, which
+  would not interoperate.
+- rtime-nts NTS-KE parsing follows RFC 8915 §4: unknown non-critical
+  records are ignored and unknown critical ones abort; the server must
+  select exactly one AEAD algorithm (new `ParsedKeResponse::ensure_offered`
+  checks it was one the client offered); a malformed Error record is fatal
+  instead of silently skipped.
+- Decrypted cookie plaintext (session keys) and rotated-out master keys are
+  zeroized.
+
+### Changed (rtime-nts)
+
+- `RecordType` gains `Unknown(u16)` and is no longer `#[repr(u16)]`; use
+  `to_u16()`. `RecordType::from_u16` is infallible.
+
 ### Changed (rtime-core)
+
+- `RtimeConfig::warnings()` reports accepted-but-ineffective settings.
 
 - `select_sources` excludes unfit sources (reported as falsetickers); new
   `selection::is_fit` and `MAX_ROOT_DISTANCE_SECS`.

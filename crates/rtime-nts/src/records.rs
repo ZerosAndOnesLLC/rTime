@@ -19,31 +19,53 @@ use crate::NtsError;
 const RECORD_HEADER_SIZE: usize = 4;
 
 /// NTS-KE record types per RFC 8915 Section 4.
+///
+/// Types this implementation does not know are kept as [`RecordType::Unknown`]
+/// so the caller can apply the critical-bit rule (RFC 8915 §4: unrecognized
+/// non-critical records MUST be ignored; critical ones abort the exchange).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u16)]
 pub enum RecordType {
-    EndOfMessage = 0,
-    NextProtocol = 1,
-    Error = 2,
-    Warning = 3,
-    AeadAlgorithm = 4,
-    NewCookieForNtpv4 = 5,
-    NtpV4ServerNegotiation = 6,
-    NtpV4PortNegotiation = 7,
+    EndOfMessage,
+    NextProtocol,
+    Error,
+    Warning,
+    AeadAlgorithm,
+    NewCookieForNtpv4,
+    NtpV4ServerNegotiation,
+    NtpV4PortNegotiation,
+    /// A record type not defined by RFC 8915 (15-bit type value).
+    Unknown(u16),
 }
 
 impl RecordType {
-    pub fn from_u16(val: u16) -> Result<Self, NtsError> {
+    /// Decode a 15-bit record type. Never fails: unrecognized values map to
+    /// [`RecordType::Unknown`].
+    pub fn from_u16(val: u16) -> Self {
         match val {
-            0 => Ok(Self::EndOfMessage),
-            1 => Ok(Self::NextProtocol),
-            2 => Ok(Self::Error),
-            3 => Ok(Self::Warning),
-            4 => Ok(Self::AeadAlgorithm),
-            5 => Ok(Self::NewCookieForNtpv4),
-            6 => Ok(Self::NtpV4ServerNegotiation),
-            7 => Ok(Self::NtpV4PortNegotiation),
-            other => Err(NtsError::UnknownRecordType(other)),
+            0 => Self::EndOfMessage,
+            1 => Self::NextProtocol,
+            2 => Self::Error,
+            3 => Self::Warning,
+            4 => Self::AeadAlgorithm,
+            5 => Self::NewCookieForNtpv4,
+            6 => Self::NtpV4ServerNegotiation,
+            7 => Self::NtpV4PortNegotiation,
+            other => Self::Unknown(other & 0x7FFF),
+        }
+    }
+
+    /// The 15-bit wire value of this record type.
+    pub fn to_u16(self) -> u16 {
+        match self {
+            Self::EndOfMessage => 0,
+            Self::NextProtocol => 1,
+            Self::Error => 2,
+            Self::Warning => 3,
+            Self::AeadAlgorithm => 4,
+            Self::NewCookieForNtpv4 => 5,
+            Self::NtpV4ServerNegotiation => 6,
+            Self::NtpV4PortNegotiation => 7,
+            Self::Unknown(v) => v & 0x7FFF,
         }
     }
 }
@@ -135,7 +157,7 @@ impl NtsKeRecord {
     /// Serialize this record into wire format bytes.
     pub fn serialize(&self) -> Vec<u8> {
         let body_len = self.body.len() as u16;
-        let type_val = self.record_type as u16;
+        let type_val = self.record_type.to_u16();
         let first_word = if self.critical {
             type_val | 0x8000 // Set the critical bit (bit 15)
         } else {
@@ -162,7 +184,7 @@ impl NtsKeRecord {
         let type_word = u16::from_be_bytes([data[0], data[1]]);
         let critical = (type_word & 0x8000) != 0;
         let record_type_val = type_word & 0x7FFF;
-        let record_type = RecordType::from_u16(record_type_val)?;
+        let record_type = RecordType::from_u16(record_type_val);
 
         let body_length = u16::from_be_bytes([data[2], data[3]]) as usize;
 
@@ -348,8 +370,14 @@ mod tests {
 
     #[test]
     fn parse_unknown_record_type() {
-        let data = [0x00, 0xFF, 0x00, 0x00]; // type=255
-        assert!(NtsKeRecord::parse(&data).is_err());
+        // Unknown types parse (the caller applies the critical-bit rule)
+        // and round-trip with their critical bit.
+        let data = [0x80, 0xFF, 0x00, 0x01, 0xAB]; // critical, type=255, 1-byte body
+        let (record, consumed) = NtsKeRecord::parse(&data).unwrap();
+        assert_eq!(consumed, 5);
+        assert!(record.critical);
+        assert_eq!(record.record_type, RecordType::Unknown(255));
+        assert_eq!(record.serialize(), data);
     }
 
     #[test]

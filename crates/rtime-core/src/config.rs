@@ -480,6 +480,28 @@ impl RtimeConfig {
 }
 
 /// Configuration validation errors.
+impl RtimeConfig {
+    /// Non-fatal problems with the configuration that operators must be told
+    /// about (settings that are accepted for compatibility but have no
+    /// effect). Logged at error level at startup.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for source in self.ntp.sources.iter().filter(|s| s.nts) {
+            out.push(format!(
+                "ntp.sources '{}': nts = true is not supported yet; this source uses \
+                 UNAUTHENTICATED NTPv4. Remove `nts = true` to silence this warning.",
+                source.address
+            ));
+        }
+        if self.ntp.nts.enabled {
+            out.push(
+                "ntp.nts.enabled = true is not supported yet; no NTS-KE listener is started".into(),
+            );
+        }
+        out
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("invalid config value: {0}")]

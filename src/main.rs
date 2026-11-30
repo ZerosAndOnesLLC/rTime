@@ -170,6 +170,9 @@ async fn main() -> Result<()> {
         config
             .validate()
             .context("configuration validation failed")?;
+        for warning in config.warnings() {
+            error!("Configuration: {}", warning);
+        }
 
         if cli.no_discipline {
             config.clock.discipline = false;

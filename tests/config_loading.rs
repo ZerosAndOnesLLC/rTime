@@ -103,6 +103,12 @@ fn full_config() {
     assert_eq!(config.ntp.sources[1].address, "time.cloudflare.com");
     assert!(config.ntp.sources[1].nts);
 
+    // NTS is accepted for compatibility but flagged loudly (not implemented).
+    let warnings = config.warnings();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("time.cloudflare.com"));
+    assert!(warnings.iter().any(|w| w.contains("ntp.nts.enabled")));
+
     // PTP
     assert!(config.ptp.enabled);
     assert_eq!(config.ptp.domain, 24);

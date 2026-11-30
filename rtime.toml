@@ -31,7 +31,6 @@ listen = "0.0.0.0:123"
 
 [[ntp.sources]]
 address = "time.cloudflare.com:123"
-nts = true
 
 [[ntp.sources]]
 address = "time.google.com:123"

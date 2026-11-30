@@ -198,11 +198,15 @@ pub fn parse_server_response(data: &[u8]) -> Result<ParsedKeResponse, NtsError> 
                 }
             }
             RecordType::AeadAlgorithm => {
+                // RFC 8915 §4.1.5: the server's response carries exactly one
+                // algorithm, and only once.
                 let algos = record.algorithm_ids();
-                // Take the first algorithm the server offers
-                if let Some(&alg) = algos.first() {
-                    algorithm = Some(alg);
+                if algorithm.is_some() || algos.len() != 1 {
+                    return Err(NtsError::MissingRecord(
+                        "AeadAlgorithm (server must select exactly one)",
+                    ));
                 }
+                algorithm = Some(algos[0]);
             }
             RecordType::NewCookieForNtpv4 => {
                 cookies.push(record.body.clone());
@@ -218,10 +222,13 @@ pub fn parse_server_response(data: &[u8]) -> Result<ParsedKeResponse, NtsError> 
                 }
             }
             RecordType::Error => {
-                if record.body.len() >= 2 {
-                    let code = u16::from_be_bytes([record.body[0], record.body[1]]);
-                    return Err(NtsError::KeError(code));
-                }
+                // Any Error record aborts the exchange; a malformed one maps
+                // to "bad request" (1) rather than being silently skipped.
+                let code = match record.body.as_slice() {
+                    [hi, lo, ..] => u16::from_be_bytes([*hi, *lo]),
+                    _ => 1,
+                };
+                return Err(NtsError::KeError(code));
             }
             RecordType::Warning => {
                 if record.body.len() >= 2 {
@@ -230,6 +237,12 @@ pub fn parse_server_response(data: &[u8]) -> Result<ParsedKeResponse, NtsError> 
                 }
             }
             RecordType::EndOfMessage => break,
+            RecordType::Unknown(t) => {
+                if record.critical {
+                    return Err(NtsError::UnknownRecordType(t));
+                }
+                // RFC 8915 §4: unrecognized non-critical records are ignored.
+            }
         }
     }
 
@@ -275,7 +288,7 @@ pub fn parse_client_request(data: &[u8]) -> Result<ParsedKeRequest, NtsError> {
             _ => {
                 if record.critical {
                     // Unknown critical record: respond with error
-                    return Err(NtsError::UnknownRecordType(record.record_type as u16));
+                    return Err(NtsError::UnknownRecordType(record.record_type.to_u16()));
                 }
                 // Non-critical unknown records are ignored
             }
@@ -313,6 +326,18 @@ pub struct ParsedKeResponse {
     pub port: Option<u16>,
 }
 
+impl ParsedKeResponse {
+    /// Verify the server selected one of the algorithms the client offered
+    /// (RFC 8915 §4.1.5). Clients must call this before deriving keys.
+    pub fn ensure_offered(&self, offered: &[u16]) -> Result<(), NtsError> {
+        if offered.contains(&self.aead_algorithm) {
+            Ok(())
+        } else {
+            Err(NtsError::UnsupportedAlgorithm(self.aead_algorithm))
+        }
+    }
+}
+
 /// Select the best AEAD algorithm from the client's offered list.
 ///
 /// Currently only supports AEAD_AES_SIV_CMAC_256 (mandatory-to-implement).
@@ -342,6 +367,75 @@ pub fn generate_cookies(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encode(records: &[NtsKeRecord]) -> Vec<u8> {
+        records.iter().flat_map(|r| r.serialize()).collect()
+    }
+
+    fn server_records(extra: Vec<NtsKeRecord>) -> Vec<u8> {
+        let mut recs = vec![
+            NtsKeRecord::next_protocol(&[NTS_NEXT_PROTOCOL_NTPV4]),
+            NtsKeRecord::aead_algorithm(&[AEAD_AES_SIV_CMAC_256]),
+            NtsKeRecord::new_cookie(vec![1, 2, 3]),
+        ];
+        recs.extend(extra);
+        recs.push(NtsKeRecord::end_of_message());
+        encode(&recs)
+    }
+
+    #[test]
+    fn unknown_noncritical_record_is_ignored() {
+        let data = server_records(vec![NtsKeRecord::new(
+            false,
+            RecordType::Unknown(0x4000),
+            vec![9, 9],
+        )]);
+        let parsed = parse_server_response(&data).unwrap();
+        assert_eq!(parsed.aead_algorithm, AEAD_AES_SIV_CMAC_256);
+    }
+
+    #[test]
+    fn unknown_critical_record_aborts() {
+        let data = server_records(vec![NtsKeRecord::new(
+            true,
+            RecordType::Unknown(0x4000),
+            vec![],
+        )]);
+        assert!(matches!(
+            parse_server_response(&data),
+            Err(NtsError::UnknownRecordType(0x4000))
+        ));
+    }
+
+    #[test]
+    fn malformed_error_record_is_fatal() {
+        let data = server_records(vec![NtsKeRecord::new(true, RecordType::Error, vec![])]);
+        assert!(matches!(
+            parse_server_response(&data),
+            Err(NtsError::KeError(1))
+        ));
+    }
+
+    #[test]
+    fn server_must_select_exactly_one_algorithm() {
+        let data = encode(&[
+            NtsKeRecord::next_protocol(&[NTS_NEXT_PROTOCOL_NTPV4]),
+            NtsKeRecord::aead_algorithm(&[AEAD_AES_SIV_CMAC_256, 16]),
+            NtsKeRecord::new_cookie(vec![1]),
+            NtsKeRecord::end_of_message(),
+        ]);
+        assert!(parse_server_response(&data).is_err());
+    }
+
+    #[test]
+    fn ensure_offered_rejects_unoffered_algorithm() {
+        let parsed = parse_server_response(&server_records(vec![])).unwrap();
+        assert!(parsed.ensure_offered(&[AEAD_AES_SIV_CMAC_256]).is_ok());
+        assert!(matches!(
+            parsed.ensure_offered(&[16]),
+            Err(NtsError::UnsupportedAlgorithm(_))
+        ));
+    }
     use crate::DEFAULT_COOKIE_COUNT;
     use rand::Rng;
 

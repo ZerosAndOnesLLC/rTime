@@ -1,11 +1,11 @@
 # rTime
 
-A high-performance NTP/PTP time synchronization service written in Rust. rTime implements NTPv4 (RFC 5905) with support for NTS (Network Time Security), PTP (IEEE 1588), clock discipline, and Prometheus metrics -- all in a single, lightweight binary.
+A high-performance NTP/PTP time synchronization service written in Rust. rTime implements NTPv4 (RFC 5905), PTP (IEEE 1588), clock discipline, and Prometheus metrics -- all in a single, lightweight binary.
 
 ## Features
 
 - **NTPv4 Client & Server** -- Full NTPv4 implementation with sub-millisecond accuracy
-- **Network Time Security (NTS)** -- TLS-based authentication for NTP (RFC 8915)
+- **Network Time Security (NTS)** -- the `rtime-nts` library implements RFC 8915 record handling, cookies and AEAD; it is **not yet wired into the daemon** (see below)
 - **PTP / IEEE 1588** -- Precision Time Protocol support for LAN-level synchronization
 - **Clock Discipline** -- PI servo loop with step/slew hybrid adjustment
 - **Source Selection** -- Marzullo's algorithm with intersection and clustering
@@ -95,7 +95,7 @@ Each source is an upstream NTP server to synchronize from:
 | Key | Required | Description |
 |-----|----------|-------------|
 | `address` | Yes | Host or host:port of the upstream NTP server |
-| `nts` | No | Enable NTS for this source (default `false`) |
+| `nts` | No | Reserved. NTS is not implemented in the daemon yet: setting `true` logs an error at startup and the source is queried with plain NTPv4 |
 
 ### `[metrics]`
 
@@ -130,7 +130,6 @@ The container exposes:
 | Port | Protocol | Service |
 |------|----------|---------|
 | 123 | UDP | NTP server |
-| 4460 | TCP | NTS-KE (when NTS is enabled) |
 | 9100 | TCP | Prometheus metrics |
 
 ## systemd
