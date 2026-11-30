@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use rtime_core::clock::{Clock, ClockError};
+use rtime_core::clock::{Clock, ClockError, LeapIndicator};
 use rtime_core::timestamp::{NtpDuration, NtpTimestamp};
 
 /// Deterministic mock clock for testing.
@@ -14,6 +14,8 @@ struct MockClockState {
     current_time: NtpTimestamp,
     frequency_ppm: f64,
     adjustable: bool,
+    leap: LeapIndicator,
+    steps: Vec<NtpDuration>,
 }
 
 impl MockClock {
@@ -23,6 +25,8 @@ impl MockClock {
                 current_time: initial_time,
                 frequency_ppm: 0.0,
                 adjustable: true,
+                leap: LeapIndicator::NoWarning,
+                steps: Vec::new(),
             })),
         }
     }
@@ -50,6 +54,16 @@ impl MockClock {
     pub fn get_frequency(&self) -> f64 {
         self.state.lock().unwrap().frequency_ppm
     }
+
+    /// The leap second currently armed via [`Clock::set_leap`].
+    pub fn leap(&self) -> LeapIndicator {
+        self.state.lock().unwrap().leap
+    }
+
+    /// Every step applied so far, in order.
+    pub fn steps(&self) -> Vec<NtpDuration> {
+        self.state.lock().unwrap().steps.clone()
+    }
 }
 
 impl Clock for MockClock {
@@ -65,6 +79,7 @@ impl Clock for MockClock {
         let raw = state.current_time.raw() as i128;
         let ntp_delta = (offset.to_nanos() as i128) * (1i128 << 32) / 1_000_000_000;
         state.current_time = NtpTimestamp::from_raw((raw + ntp_delta) as u64);
+        state.steps.push(offset);
         Ok(())
     }
 
@@ -91,6 +106,15 @@ impl Clock for MockClock {
 
     fn is_adjustable(&self) -> bool {
         self.state.lock().unwrap().adjustable
+    }
+
+    fn set_leap(&self, leap: LeapIndicator) -> Result<(), ClockError> {
+        let mut state = self.state.lock().unwrap();
+        if !state.adjustable {
+            return Err(ClockError::PermissionDenied);
+        }
+        state.leap = leap;
+        Ok(())
     }
 }
 
@@ -128,6 +152,17 @@ mod tests {
         assert!(!clock.is_adjustable());
         assert!(clock.step(NtpDuration::from_nanos(1000)).is_err());
         assert!(clock.adjust_frequency(1.0).is_err());
+    }
+
+    #[test]
+    fn mock_clock_records_steps_and_leap() {
+        let clock = MockClock::new(NtpTimestamp::new(1000, 0));
+        clock.step(NtpDuration::from_millis(5)).unwrap();
+        assert_eq!(clock.steps(), vec![NtpDuration::from_millis(5)]);
+        clock.set_leap(LeapIndicator::LastMinute61Seconds).unwrap();
+        assert_eq!(clock.leap(), LeapIndicator::LastMinute61Seconds);
+        clock.set_adjustable(false);
+        assert!(clock.set_leap(LeapIndicator::NoWarning).is_err());
     }
 
     #[test]
