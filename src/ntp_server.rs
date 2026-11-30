@@ -156,11 +156,29 @@ const SERVER_SEND_BUFFER: usize = 1024 * 1024;
 pub async fn run_ntp_server(
     listen_addr: SocketAddr,
     server_state: Arc<RwLock<ServerState>>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
     metrics_enabled: bool,
     rate_limit: f64,
     rate_burst: u32,
 ) -> Result<()> {
+    let socket = bind_server_socket(listen_addr)?;
+    info!(
+        "NTP server rate_limit={}/s, burst={}",
+        rate_limit, rate_burst
+    );
+    serve(
+        socket,
+        server_state,
+        shutdown,
+        metrics_enabled,
+        rate_limit,
+        rate_burst,
+    )
+    .await
+}
+
+/// Bind the server socket with large buffers and kernel RX timestamps.
+fn bind_server_socket(listen_addr: SocketAddr) -> Result<UdpSocket> {
     let (std_socket, granted_recv, granted_send) =
         rtime_net::udp::bind_udp(listen_addr, SERVER_RECV_BUFFER, SERVER_SEND_BUFFER)
             .with_context(|| format!("failed to bind NTP server socket on {listen_addr}"))?;
@@ -177,12 +195,22 @@ pub async fn run_ntp_server(
             false
         }
     };
-
     info!(
-        "NTP server listening on {} (rate_limit={}/s, burst={}, rcvbuf={}, sndbuf={}, kernel_rx_timestamps={})",
-        listen_addr, rate_limit, rate_burst, granted_recv, granted_send, kernel_ts
+        "NTP server listening on {} (rcvbuf={}, sndbuf={}, kernel_rx_timestamps={})",
+        listen_addr, granted_recv, granted_send, kernel_ts
     );
+    Ok(socket)
+}
 
+/// Serve NTP requests on an already-bound socket until shutdown.
+async fn serve(
+    socket: UdpSocket,
+    server_state: Arc<RwLock<ServerState>>,
+    mut shutdown: watch::Receiver<bool>,
+    metrics_enabled: bool,
+    rate_limit: f64,
+    rate_burst: u32,
+) -> Result<()> {
     let mut buf = [0u8; 512];
     let mut rate_limiter = RateLimiter::new(rate_limit, rate_burst);
     let mut consecutive_recv_errors: u32 = 0;
@@ -400,6 +428,155 @@ mod tests {
             rl.check("198.51.100.1".parse().unwrap(), now),
             RateDecision::Limit { known: false }
         );
+    }
+
+    use rtime_core::clock::LeapIndicator as Li;
+    use std::time::Duration;
+
+    struct Server {
+        addr: SocketAddr,
+        state: Arc<RwLock<ServerState>>,
+        shutdown: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<Result<()>>,
+    }
+
+    async fn start(rate_limit: f64, burst: u32) -> Server {
+        let socket = bind_server_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let state = Arc::new(RwLock::new(ServerState::default()));
+        let (shutdown, rx) = watch::channel(false);
+        let task = tokio::spawn(serve(
+            socket,
+            Arc::clone(&state),
+            rx,
+            false,
+            rate_limit,
+            burst,
+        ));
+        Server {
+            addr,
+            state,
+            shutdown,
+            task,
+        }
+    }
+
+    async fn client(server: SocketAddr) -> UdpSocket {
+        let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        c.connect(server).await.unwrap();
+        c
+    }
+
+    async fn exchange(c: &UdpSocket, payload: &[u8]) -> Option<NtpPacket> {
+        c.send(payload).await.unwrap();
+        let mut buf = [0u8; 512];
+        match tokio::time::timeout(Duration::from_millis(300), c.recv(&mut buf)).await {
+            Ok(Ok(n)) => Some(NtpPacket::parse(&buf[..n]).unwrap()),
+            _ => None,
+        }
+    }
+
+    fn request(cookie: u64) -> [u8; 48] {
+        NtpPacket::new_client_request(NtpTimestamp::from_raw(cookie)).serialize()
+    }
+
+    #[tokio::test]
+    async fn answers_with_current_state() {
+        let srv = start(100.0, 100).await;
+        let c = client(srv.addr).await;
+
+        // Unsynchronized at start.
+        let r = exchange(&c, &request(0x1234)).await.expect("reply");
+        assert_eq!(r.mode, NtpMode::Server);
+        assert_eq!(r.origin_ts, NtpTimestamp::from_raw(0x1234));
+        assert_eq!(r.stratum, 16);
+        assert_eq!(r.leap_indicator, Li::AlarmUnsynchronized);
+        assert!(r.receive_ts <= r.transmit_ts);
+
+        // The selection loop updates the state; the next reply reflects it.
+        *srv.state.write().await = ServerState {
+            stratum: 3,
+            reference_id: 0x0a00_0001,
+            reference_ts: NtpTimestamp::now(),
+            root_delay: 0x100,
+            root_dispersion: 0x100,
+            leap_indicator: Li::NoWarning,
+            precision: -20,
+        };
+        let r = exchange(&c, &request(0x5678)).await.expect("reply");
+        assert_eq!(r.stratum, 3);
+        assert_eq!(r.reference_id, 0x0a00_0001);
+        assert_eq!(r.leap_indicator, Li::NoWarning);
+        assert!(r.root_dispersion >= 0x100);
+
+        let _ = srv.shutdown.send(true);
+        srv.task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn junk_and_non_client_packets_are_dropped_and_server_survives() {
+        let srv = start(100.0, 100).await;
+        let c = client(srv.addr).await;
+
+        assert!(exchange(&c, &[0u8; 10]).await.is_none(), "short packet");
+        assert!(exchange(&c, &[0xFFu8; 48]).await.is_none(), "garbage");
+        let mut server_mode = NtpPacket::new_client_request(NtpTimestamp::from_raw(9));
+        server_mode.mode = NtpMode::Server;
+        assert!(
+            exchange(&c, &server_mode.serialize()).await.is_none(),
+            "mode 4"
+        );
+
+        assert!(exchange(&c, &request(42)).await.is_some(), "still serving");
+        let _ = srv.shutdown.send(true);
+        srv.task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn over_limit_known_client_gets_kod_rate() {
+        // Burst of 2, refill effectively never.
+        let srv = start(0.001, 2).await;
+        let c = client(srv.addr).await;
+        assert_eq!(exchange(&c, &request(1)).await.unwrap().stratum, 16);
+        assert_eq!(exchange(&c, &request(2)).await.unwrap().stratum, 16);
+        let kod = exchange(&c, &request(3))
+            .await
+            .expect("KoD for a known client");
+        assert_eq!(kod.stratum, 0);
+        assert_eq!(kod.reference_id, u32::from_be_bytes(*b"RATE"));
+        assert_eq!(kod.origin_ts, NtpTimestamp::from_raw(3));
+
+        // A different client is unaffected.
+        let other = UdpSocket::bind("127.0.0.2:0").await;
+        if let Ok(other) = other {
+            other.connect(srv.addr).await.unwrap();
+            assert_eq!(exchange(&other, &request(4)).await.unwrap().stratum, 16);
+        }
+        let _ = srv.shutdown.send(true);
+        srv.task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn state_lock_is_not_held_while_serving() {
+        let srv = start(100.0, 100).await;
+        let c = client(srv.addr).await;
+        for i in 0..20 {
+            assert!(exchange(&c, &request(i + 1)).await.is_some());
+            // A writer must always get the lock promptly between requests.
+            let guard = tokio::time::timeout(Duration::from_millis(50), srv.state.write())
+                .await
+                .expect("writer starved");
+            drop(guard);
+        }
+        let _ = srv.shutdown.send(true);
+        srv.task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn bind_failure_is_an_error() {
+        let held = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = held.local_addr().unwrap();
+        assert!(bind_server_socket(addr).is_err());
     }
 
     #[test]
