@@ -998,7 +998,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rtime-clock"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "libc",
  "nix",
@@ -1008,7 +1008,7 @@ dependencies = [
 
 [[package]]
 name = "rtime-core"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -1017,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "rtime-metrics"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "axum",
  "metrics",
@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "rtime-net"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "libc",
  "nix",
@@ -1040,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "rtime-ntp"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "rtime-core",
  "thiserror",
@@ -1048,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "rtime-nts"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "aes-siv",
  "rand 0.10.4",
@@ -1060,7 +1060,7 @@ dependencies = [
 
 [[package]]
 name = "rtime-ptp"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "rtime-core",
  "thiserror",
@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "rtime-refclock"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "rtime-core",
  "thiserror",
@@ -1076,7 +1076,7 @@ dependencies = [
 
 [[package]]
 name = "rtimed"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "axum",
