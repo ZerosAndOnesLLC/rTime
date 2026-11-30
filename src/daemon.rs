@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use tokio::sync::{RwLock, mpsc, watch};
@@ -14,6 +15,7 @@ use rtime_core::selection::select_sources;
 use rtime_core::servo::ServoConfig;
 use rtime_core::source::{SourceId, SourceMeasurement};
 use rtime_core::steps::StepLedger;
+use rtime_core::timestamp::{NtpDuration, NtpTimestamp};
 use rtime_metrics::instruments;
 use rtime_ntp::server::ServerState;
 
@@ -185,6 +187,7 @@ impl Daemon {
                 })?
                 .clone();
             let shutdown = self.shutdown_rx.clone();
+            let step_rx = self.step_rx.clone();
             let metrics_enabled = self.config.metrics.enabled;
             let min_poll = source.min_poll;
             let max_poll = source.max_poll;
@@ -193,6 +196,7 @@ impl Daemon {
                 if let Err(e) = ntp_client::run_ntp_client(
                     address.clone(),
                     tx,
+                    step_rx,
                     shutdown,
                     metrics_enabled,
                     min_poll,
@@ -403,9 +407,14 @@ impl Daemon {
         Ok(())
     }
 
-    /// The selection loop receives measurements from NTP client tasks,
-    /// runs Marzullo's algorithm / source selection, and updates the server state.
-    /// When a system offset is computed, it is sent to the clock discipline task.
+    /// The selection loop receives measurements from the source tasks, runs
+    /// Marzullo's algorithm / source selection, and updates the server state.
+    /// When a system offset is computed, it is sent to the clock discipline
+    /// task.
+    ///
+    /// A periodic tick re-evaluates the cache even when no measurement
+    /// arrives, so the daemon stops advertising itself as synchronized once
+    /// its sources are gone (holdover).
     async fn run_selection_loop(
         &mut self,
         server_state: Arc<RwLock<ServerState>>,
@@ -413,171 +422,278 @@ impl Daemon {
         daemon_status: Arc<RwLock<DaemonStatus>>,
         ready: Arc<AtomicBool>,
     ) {
-        // Collect recent measurements per source. We keep the latest measurement
-        // from each source for the selection algorithm. Entries are raw as
-        // measured; `usable_measurements` reconciles them against the step
-        // ledger and expiry at selection time.
-        let mut latest_measurements: std::collections::HashMap<String, StampedMeasurement> =
-            std::collections::HashMap::new();
+        let configured_sources =
+            self.config.ntp.sources.len() + usize::from(self.config.ptp.enabled);
+        let mut sel = SelectionState::new(
+            self.config.clock.min_sources,
+            configured_sources,
+            Duration::from_secs(self.config.clock.initial_sync_wait_secs),
+        );
 
         let mut shutdown = self.shutdown_rx.clone();
+        let mut tick = tokio::time::interval(SELECTION_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
-            tokio::select! {
+            let publish = tokio::select! {
                 Some(stamped) = self.measurement_rx.recv() => {
-                    let measurement = &stamped.measurement;
-                    let source_key = measurement.id.to_string();
-                    let offset_ms = measurement.offset.to_millis_f64();
-                    let delay_ms = measurement.delay.to_millis_f64();
-                    let jitter = measurement.jitter;
-
-                    info!(
+                    let m = &stamped.measurement;
+                    debug!(
                         "Measurement from {}: offset={:+.3}ms delay={:.3}ms jitter={:.3}ms stratum={}",
-                        source_key, offset_ms, delay_ms, jitter * 1000.0, measurement.stratum,
+                        m.id,
+                        m.offset.to_millis_f64(),
+                        m.delay.to_millis_f64(),
+                        m.jitter * 1000.0,
+                        m.stratum,
                     );
+                    sel.first_measurement_at.get_or_insert_with(Instant::now);
+                    sel.cache.insert(m.id.to_string(), stamped);
+                    true
+                }
+                _ = tick.tick() => false,
+                result = shutdown.changed() => {
+                    if result.is_err() || *shutdown.borrow() {
+                        info!("Selection loop shutting down");
+                        break;
+                    }
+                    continue;
+                }
+            };
 
-                    latest_measurements.insert(source_key, stamped);
+            // Reconcile every cached measurement with the clock steps applied
+            // since it was taken, dropping expired / straddling ones.
+            let (measurements, ledger_sequence) = {
+                let ledger = self.step_rx.borrow();
+                (
+                    usable_measurements(&mut sel.cache, &ledger, Instant::now()),
+                    ledger.sequence(),
+                )
+            };
+            let result = select_sources(&measurements);
+            let peer = result
+                .system_peer
+                .as_ref()
+                .and_then(|id| measurements.iter().find(|m| m.id == *id));
 
-                    // Run source selection on every cached measurement that is
-                    // still trustworthy after the clock steps applied since it
-                    // was taken.
-                    let (measurements, ledger_sequence) = {
-                        let ledger = self.step_rx.borrow();
-                        (
-                            usable_measurements(&mut latest_measurements, &ledger, Instant::now()),
-                            ledger.sequence(),
-                        )
-                    };
+            if metrics_enabled && publish {
+                instruments::record_selection_truechimers(result.truechimers.len());
+                instruments::record_selection_falsetickers(result.falsetickers.len());
+                instruments::record_clock_jitter(result.system_jitter);
+            }
 
-                    if !measurements.is_empty() {
-                        let result = select_sources(&measurements);
-                        let sys_offset_ms = result.system_offset.to_millis_f64();
-
-                        info!(
+            let now = Instant::now();
+            match peer {
+                Some(selected) => {
+                    sel.last_peer_at = Some(now);
+                    if publish {
+                        debug!(
                             "Selection: system_offset={:+.3}ms truechimers={} falsetickers={} jitter={:.3}ms",
-                            sys_offset_ms,
+                            result.system_offset.to_millis_f64(),
                             result.truechimers.len(),
                             result.falsetickers.len(),
                             result.system_jitter * 1000.0,
                         );
-
-                        // Record selection metrics.
-                        if metrics_enabled {
-                            instruments::record_selection_truechimers(result.truechimers.len());
-                            instruments::record_selection_falsetickers(result.falsetickers.len());
-                            instruments::record_clock_jitter(result.system_jitter);
-                        }
-
-                        if let Some(ref peer_id) = result.system_peer {
-                            // Find the measurement for the selected system peer.
-                            if let Some(selected) = measurements.iter().find(|m| m.id == *peer_id) {
-                                // Reject sources with invalid stratum (valid synced range: 1-15).
-                                if selected.stratum == 0 || selected.stratum > 15 {
-                                    warn!(
-                                        "Ignoring peer {} with invalid stratum {}",
-                                        peer_id, selected.stratum,
-                                    );
-                                    continue;
-                                }
+                        if sel.initial_sync_allowed(result.truechimers.len(), now) {
+                            let new_state = synced_server_state(selected, result.system_jitter);
+                            let changed = {
                                 let mut state = server_state.write().await;
-                                state.stratum = selected.stratum.saturating_add(1);
-                                state.leap_indicator = selected.leap_indicator;
-                                state.root_delay = selected.root_delay.to_ntp_short()
-                                    + selected.delay.abs().to_ntp_short();
-                                state.root_dispersion = selected.root_dispersion.to_ntp_short()
-                                    + selected.dispersion.abs().to_ntp_short();
-                                state.reference_ts = selected.time;
-
-                                if let SourceId::Ntp { reference_id, .. } = &selected.id {
-                                    state.reference_id = *reference_id;
-                                }
-
+                                let changed = state.stratum != new_state.stratum
+                                    || state.reference_id != new_state.reference_id
+                                    || state.leap_indicator != new_state.leap_indicator;
+                                *state = new_state;
+                                changed
+                            };
+                            if changed || sel.current_peer.as_ref() != Some(&selected.id) {
                                 info!(
-                                    "Server state updated: stratum={} ref_id=0x{:08x} peer={}",
-                                    state.stratum, state.reference_id, peer_id,
+                                    "Synchronized to {} (stratum {}, offset {:+.3}ms, {} truechimers)",
+                                    selected.id,
+                                    new_state.stratum,
+                                    result.system_offset.to_millis_f64(),
+                                    result.truechimers.len(),
                                 );
-
-                                // Record clock stratum metric.
-                                if metrics_enabled {
-                                    instruments::record_clock_stratum(state.stratum);
-                                }
+                            }
+                            sel.current_peer = Some(selected.id.clone());
+                            sel.published = true;
+                            if metrics_enabled {
+                                instruments::record_clock_stratum(new_state.stratum);
+                                instruments::record_clock_offset(
+                                    result.system_offset.to_seconds_f64(),
+                                );
                             }
 
-                            // Send system offset to clock discipline task.
                             let _ = self.offset_tx.send(Some(SelectedOffset {
                                 offset: result.system_offset,
                                 ledger_sequence,
                             }));
 
-                            // Mark daemon as ready after first successful selection.
-                            if !ready.load(Ordering::Relaxed) {
-                                ready.store(true, Ordering::Relaxed);
-                                info!("Daemon ready: first successful source selection complete");
-                            }
-
-                            // Record system offset metric.
-                            if metrics_enabled {
-                                instruments::record_clock_offset(
-                                    result.system_offset.to_seconds_f64(),
-                                );
+                            if !ready.swap(true, Ordering::Relaxed) {
+                                info!("Daemon ready: source selection complete");
                             }
                         } else {
-                            warn!(
-                                "No system peer selected ({} measurements, {} truechimers)",
-                                measurements.len(),
+                            info!(
+                                "Waiting for {} agreeing sources before the first clock \
+                                 correction ({} so far)",
+                                sel.required_sources(),
                                 result.truechimers.len(),
                             );
                         }
-
-                        // Update management API status.
-                        {
-                            let mut mgmt = daemon_status.write().await;
-
-                            let synchronized = result.system_peer.is_some();
-                            let stratum = if let Some(ref peer_id) = result.system_peer {
-                                measurements.iter()
-                                    .find(|m| m.id == *peer_id)
-                                    .map(|m| m.stratum.saturating_add(1))
-                                    .unwrap_or(16)
-                            } else {
-                                16
-                            };
-
-                            mgmt.clock.offset_ms = sys_offset_ms;
-                            mgmt.clock.jitter_ms = result.system_jitter * 1000.0;
-                            mgmt.clock.stratum = stratum;
-                            mgmt.clock.synchronized = synchronized;
-
-                            mgmt.sources = measurements.iter().map(|m| {
-                                let selected = result.system_peer.as_ref()
-                                    .is_some_and(|peer| *peer == m.id);
-                                let reachable = result.truechimers.contains(&m.id);
-                                SourceStatus {
-                                    id: m.id.to_string(),
-                                    offset_ms: m.offset.to_millis_f64(),
-                                    delay_ms: m.delay.to_millis_f64(),
-                                    jitter_ms: m.jitter * 1000.0,
-                                    stratum: m.stratum,
-                                    reachable,
-                                    selected,
-                                }
-                            }).collect();
+                    }
+                }
+                None => {
+                    if publish && !measurements.is_empty() {
+                        warn!(
+                            "No system peer selected ({} measurements, {} truechimers, {} rejected)",
+                            measurements.len(),
+                            result.truechimers.len(),
+                            result.falsetickers.len(),
+                        );
+                    }
+                    if sel.current_peer.is_some()
+                        && sel.holdover_expired(measurements.is_empty(), now)
+                    {
+                        warn!(
+                            "Lost all usable time sources; advertising unsynchronized \
+                             (stratum 16) to clients"
+                        );
+                        *server_state.write().await = ServerState::default();
+                        sel.current_peer = None;
+                        ready.store(false, Ordering::Relaxed);
+                        if metrics_enabled {
+                            instruments::record_clock_stratum(16);
                         }
                     }
                 }
-                result = shutdown.changed() => {
-                    if result.is_ok() && *shutdown.borrow() {
-                        info!("Selection loop shutting down");
-                        break;
-                    }
-                }
-                else => {
-                    // All senders dropped (all clients exited).
-                    info!("All NTP client tasks exited, selection loop ending");
-                    break;
-                }
+            }
+
+            // Update management API status.
+            {
+                let state = *server_state.read().await;
+                let mut mgmt = daemon_status.write().await;
+                mgmt.clock.offset_ms = result.system_offset.to_millis_f64();
+                mgmt.clock.jitter_ms = result.system_jitter * 1000.0;
+                mgmt.clock.stratum = state.stratum;
+                mgmt.clock.synchronized = sel.current_peer.is_some();
+                mgmt.sources = measurements
+                    .iter()
+                    .map(|m| SourceStatus {
+                        id: m.id.to_string(),
+                        offset_ms: m.offset.to_millis_f64(),
+                        delay_ms: m.delay.to_millis_f64(),
+                        jitter_ms: m.jitter * 1000.0,
+                        stratum: m.stratum,
+                        reachable: result.truechimers.contains(&m.id),
+                        selected: result.system_peer.as_ref() == Some(&m.id),
+                    })
+                    .collect();
             }
         }
+    }
+}
+
+/// How often the selection loop re-evaluates its cache without a new
+/// measurement (expiry, holdover).
+const SELECTION_TICK: Duration = Duration::from_secs(16);
+
+/// How long the daemon keeps advertising its last synchronized state while
+/// sources are cached but no system peer can be selected. When the cache
+/// empties (every source silent past its validity window) it unsynchronizes
+/// immediately.
+const NO_PEER_HOLDOVER: Duration = Duration::from_secs(15 * 60);
+
+/// Mutable state of the selection loop.
+struct SelectionState {
+    cache: HashMap<String, StampedMeasurement>,
+    min_sources: usize,
+    initial_sync_wait: Duration,
+    first_measurement_at: Option<Instant>,
+    /// Whether an offset has ever been published to the discipline task.
+    published: bool,
+    /// Current system peer while we advertise ourselves as synchronized.
+    current_peer: Option<SourceId>,
+    last_peer_at: Option<Instant>,
+}
+
+impl SelectionState {
+    fn new(min_sources: u32, configured_sources: usize, initial_sync_wait: Duration) -> Self {
+        let min_sources = (min_sources as usize).min(configured_sources).max(1);
+        Self {
+            cache: HashMap::new(),
+            min_sources,
+            initial_sync_wait,
+            first_measurement_at: None,
+            published: false,
+            current_peer: None,
+            last_peer_at: None,
+        }
+    }
+
+    fn required_sources(&self) -> usize {
+        self.min_sources
+    }
+
+    /// The first correction (which may be an unbounded initial step) needs
+    /// `min_sources` agreeing truechimers, or the initial wait to have passed.
+    /// Later corrections are bounded by the servo's panic threshold and are
+    /// not gated.
+    fn initial_sync_allowed(&self, truechimers: usize, now: Instant) -> bool {
+        if self.published || truechimers >= self.min_sources {
+            return true;
+        }
+        let waited = self
+            .first_measurement_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= self.initial_sync_wait);
+        if waited {
+            warn!(
+                "Only {} of {} required sources agree after {}s; proceeding with the first \
+                 clock correction anyway",
+                truechimers,
+                self.min_sources,
+                self.initial_sync_wait.as_secs()
+            );
+        }
+        waited
+    }
+
+    fn holdover_expired(&self, cache_empty: bool, now: Instant) -> bool {
+        cache_empty
+            || self
+                .last_peer_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= NO_PEER_HOLDOVER)
+    }
+}
+
+/// Server state advertised while synchronized to `selected`.
+fn synced_server_state(selected: &SourceMeasurement, system_jitter: f64) -> ServerState {
+    // RFC 5905 §7.3: above stratum 1 the reference ID identifies the
+    // upstream server (its IPv4 address), which lets downstream servers
+    // detect timing loops. IPv6 upstreams would need an MD5 hash of the
+    // address; we pass the upstream's own reference ID through instead.
+    let reference_id = match &selected.id {
+        SourceId::Ntp {
+            address,
+            reference_id,
+        } => match address.ip() {
+            std::net::IpAddr::V4(v4) => u32::from(v4),
+            std::net::IpAddr::V6(_) => *reference_id,
+        },
+        SourceId::Ptp { .. } => u32::from_be_bytes(*b"PTP\0"),
+        SourceId::RefClock { .. } => u32::from_be_bytes(*b"REF\0"),
+    };
+    ServerState {
+        stratum: selected.stratum.saturating_add(1).min(16),
+        reference_id,
+        reference_ts: NtpTimestamp::now(),
+        root_delay: selected
+            .root_delay
+            .to_ntp_short()
+            .saturating_add(selected.delay.abs().to_ntp_short()),
+        root_dispersion: selected
+            .root_dispersion
+            .to_ntp_short()
+            .saturating_add(selected.dispersion.abs().to_ntp_short())
+            .saturating_add(NtpDuration::from_seconds_f64(system_jitter.max(0.0)).to_ntp_short()),
+        leap_indicator: selected.leap_indicator,
+        precision: ServerState::default().precision,
     }
 }
 
@@ -592,7 +708,7 @@ impl Daemon {
 ///   correction is never re-applied from a stale cache (the doubling failure
 ///   this guards against is described in [`rtime_core::steps`]).
 fn usable_measurements(
-    cache: &mut std::collections::HashMap<String, StampedMeasurement>,
+    cache: &mut HashMap<String, StampedMeasurement>,
     ledger: &StepLedger,
     now: Instant,
 ) -> Vec<SourceMeasurement> {
@@ -647,12 +763,56 @@ fn bind_tcp_reuseaddr(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListen
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr};
-    use std::time::Duration;
 
     use rtime_core::clock::LeapIndicator;
-    use rtime_core::timestamp::{NtpDuration, NtpTimestamp};
+
+    #[test]
+    fn initial_sync_waits_for_min_sources() {
+        let t0 = Instant::now();
+        let mut sel = SelectionState::new(2, 4, Duration::from_secs(60));
+        sel.first_measurement_at = Some(t0);
+        // One source answering first cannot decide the initial step...
+        assert!(!sel.initial_sync_allowed(1, t0 + Duration::from_secs(1)));
+        // ...two agreeing sources can.
+        assert!(sel.initial_sync_allowed(2, t0 + Duration::from_secs(1)));
+        // After the wait, a lone survivor is accepted.
+        assert!(sel.initial_sync_allowed(1, t0 + Duration::from_secs(61)));
+        // Once synced, corrections are no longer gated.
+        sel.published = true;
+        assert!(sel.initial_sync_allowed(1, t0));
+    }
+
+    #[test]
+    fn min_sources_capped_at_configured() {
+        let sel = SelectionState::new(3, 1, Duration::from_secs(60));
+        assert_eq!(sel.required_sources(), 1);
+        let sel = SelectionState::new(5, 0, Duration::from_secs(60));
+        assert_eq!(sel.required_sources(), 1);
+    }
+
+    #[test]
+    fn holdover_expires_when_cache_empty_or_peer_lost_too_long() {
+        let t0 = Instant::now();
+        let mut sel = SelectionState::new(1, 1, Duration::from_secs(60));
+        sel.last_peer_at = Some(t0);
+        assert!(sel.holdover_expired(true, t0));
+        assert!(!sel.holdover_expired(false, t0 + Duration::from_secs(60)));
+        assert!(sel.holdover_expired(false, t0 + NO_PEER_HOLDOVER));
+    }
+
+    #[test]
+    fn synced_state_saturates_and_uses_upstream_address_as_refid() {
+        let mut m = ntp_measurement(7, 0, Instant::now(), Duration::from_millis(1)).measurement;
+        m.root_delay = NtpDuration::from_seconds_f64(70_000.0);
+        m.root_dispersion = NtpDuration::from_seconds_f64(70_000.0);
+        let state = synced_server_state(&m, 0.001);
+        assert_eq!(state.root_delay, u32::MAX);
+        assert_eq!(state.root_dispersion, u32::MAX);
+        assert_eq!(state.stratum, 3);
+        assert_eq!(state.reference_id, u32::from(Ipv4Addr::new(10, 0, 0, 7)));
+        assert_eq!(state.leap_indicator, LeapIndicator::NoWarning);
+    }
 
     fn ntp_measurement(
         n: u8,

@@ -76,6 +76,8 @@ rTime is configured via a TOML file. See `rtime.toml` for a complete example.
 | `step_threshold_ms` | `128` | Offset threshold (ms) above which the clock is stepped instead of slewed |
 | `panic_threshold_ms` | `1000000` | Offset threshold (ms) above which the daemon refuses to adjust in steady state (safety; 1000 s, like `ntpd`) |
 | `allow_initial_step` | `true` | Permit one unrestricted step on the first measurement after start, bypassing `panic_threshold_ms` (like `ntpd -g`) |
+| `min_sources` | `2` | Agreeing sources required before the first clock correction (capped at the number of configured sources), so one reply cannot decide the initial step |
+| `initial_sync_wait_secs` | `60` | How long the first correction waits for `min_sources` before proceeding with fewer |
 | `panic_restart_after` | `8` | After this many consecutive offsets refused by the panic clamp, exit with an error so the supervisor restarts the daemon and `allow_initial_step` can recover the clock. `0` disables |
 | `interface` | `"system"` | Clock interface (`system` for standard adjtime) |
 

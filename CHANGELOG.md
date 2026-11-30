@@ -28,8 +28,46 @@ All notable changes to this project are documented here. The format is based on
   suspends polling of that server for 6 h. The poll interval adapts between
   `min_poll` and `max_poll` (previously `max_poll` was ignored).
 - Per-source jitter is reported in seconds, consistent with selection.
+- **Unsynchronized or insane upstreams no longer vote.** Replies with
+  LI=3, stratum 16, a zero or future reference time, or root distance of
+  16 s or more are rejected (RFC 5905 §8), and selection excludes sources
+  with root distance above 1.5 s (MAXDIST). Previously such a source could
+  be elected system peer, after which the daemon silently stopped
+  disciplining.
+- Root delay / dispersion arithmetic saturates instead of wrapping, so a
+  hostile upstream cannot make a bad chain advertise as near-perfect.
+- **Holdover.** The selection loop re-evaluates every 16 s. When every
+  source has gone silent (or no system peer is found for 15 min) the server
+  advertises stratum 16 / LI=3, `/ready` goes false and the management API
+  reports unsynchronized, instead of claiming to be synchronized forever.
+  The advertised root dispersion now grows at 15 PPM between updates.
+- **The first clock correction waits for agreeing sources.** New
+  `clock.min_sources` (default 2, capped at the configured source count)
+  and `clock.initial_sync_wait_secs` (default 60): the initial, possibly
+  unbounded, step is no longer decided by whichever single server answers
+  first.
+- **Clock filter.** Each source keeps an RFC 5905 eight-sample filter and
+  forwards the minimum-distance sample, suppressing popcorn spikes. The
+  sample dispersion is now its own error budget instead of double-counting
+  root dispersion.
+- The advertised reference ID is the upstream's IPv4 address (RFC 5905
+  §7.3) so downstream servers can detect timing loops.
+- Per-measurement / per-selection log lines moved to `debug`; `info` now
+  logs only synchronization changes.
+
+### Changed (rtime-core)
+
+- `select_sources` excludes unfit sources (reported as falsetickers); new
+  `selection::is_fit` and `MAX_ROOT_DISTANCE_SECS`.
+- `NtpDuration::to_ntp_short` saturates at `u32::MAX`.
+- `ClockConfig` gains `min_sources` and `initial_sync_wait_secs`.
 
 ### Changed (rtime-ntp)
+
+- `ClientError` gains `Unsynchronized` and `BogusHeader`; `process_response`
+  applies the RFC 5905 header sanity checks.
+- `ServerState` is `Copy`, defaults to MAXDISP root dispersion, and
+  `build_response` ages root dispersion via `aged_root_dispersion`.
 
 - `PollInterval::with_bounds` clamps exponents to `1..=17` (was `4..=17`);
   new `set_exponent`, `min_exponent` and `max_exponent`.

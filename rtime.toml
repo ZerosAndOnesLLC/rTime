@@ -16,6 +16,12 @@ allow_initial_step = true
 # out of range (e.g. after a long VM suspend); exit so the supervisor restarts
 # the daemon and `allow_initial_step` steps it back. 0 = never exit.
 panic_restart_after = 8
+# The first clock correction (which may be the unrestricted initial step)
+# waits until this many sources agree, so a single unauthenticated reply
+# cannot set the clock. Capped at the number of configured sources; after
+# `initial_sync_wait_secs` the daemon proceeds with fewer.
+min_sources = 2
+initial_sync_wait_secs = 60
 interface = "system"
 
 [ntp]

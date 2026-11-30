@@ -1,6 +1,19 @@
+use crate::clock::LeapIndicator;
 use crate::marzullo;
 use crate::source::{SourceId, SourceMeasurement};
 use crate::timestamp::NtpDuration;
+
+/// Maximum root distance (seconds) a source may have and still be selected
+/// (RFC 5905 MAXDIST).
+pub const MAX_ROOT_DISTANCE_SECS: f64 = 1.5;
+
+/// Whether a measurement is fit to take part in selection (RFC 5905 §11.2.1
+/// `fit()`): synchronized, valid stratum, root distance within MAXDIST.
+pub fn is_fit(m: &SourceMeasurement) -> bool {
+    m.leap_indicator != LeapIndicator::AlarmUnsynchronized
+        && (1..=15).contains(&m.stratum)
+        && m.root_distance().to_seconds_f64() <= MAX_ROOT_DISTANCE_SECS
+}
 
 /// Result of the full source selection pipeline.
 #[derive(Clone, Debug)]
@@ -19,11 +32,33 @@ pub struct SelectionResult {
 
 /// Run the full source selection pipeline:
 ///
+/// 0. Unfit sources (unsynchronized, stratum outside 1..=15, root distance
+///    above [`MAX_ROOT_DISTANCE_SECS`]) are excluded and reported as
+///    falsetickers.
 /// 1. Marzullo's intersection to identify truechimers vs falsetickers.
 /// 2. Select the system peer (truechimer with lowest `root_distance`).
 /// 3. Compute a weighted-average offset (weight = 1 / root_distance).
 /// 4. Compute system jitter as the RMS of truechimer offset residuals.
-pub fn select_sources(measurements: &[SourceMeasurement]) -> SelectionResult {
+pub fn select_sources(all: &[SourceMeasurement]) -> SelectionResult {
+    let unfit_ids: Vec<SourceId> = all
+        .iter()
+        .filter(|m| !is_fit(m))
+        .map(|m| m.id.clone())
+        .collect();
+    let fit: Vec<SourceMeasurement>;
+    let measurements: &[SourceMeasurement] = if unfit_ids.is_empty() {
+        all
+    } else {
+        fit = all.iter().filter(|m| is_fit(m)).cloned().collect();
+        &fit
+    };
+
+    let mut result = select_fit(measurements);
+    result.falsetickers.extend(unfit_ids);
+    result
+}
+
+fn select_fit(measurements: &[SourceMeasurement]) -> SelectionResult {
     if measurements.is_empty() {
         return SelectionResult {
             system_offset: NtpDuration::ZERO,
@@ -118,7 +153,6 @@ pub fn select_sources(measurements: &[SourceMeasurement]) -> SelectionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clock::LeapIndicator;
     use crate::timestamp::NtpTimestamp;
     use std::net::SocketAddr;
 
@@ -242,6 +276,23 @@ mod tests {
             "offset should be pulled toward 20ms by low-root-distance source, got {}ms",
             result.system_offset.to_millis_f64()
         );
+    }
+
+    #[test]
+    fn unfit_sources_never_vote() {
+        let good = make_measurement(1, 10.0, 5.0, 1.0, 1.0);
+        let mut unsynced = make_measurement(2, 500.0, 1.0, 0.1, 0.1);
+        unsynced.stratum = 16;
+        let mut alarm = make_measurement(3, 500.0, 1.0, 0.1, 0.1);
+        alarm.leap_indicator = LeapIndicator::AlarmUnsynchronized;
+        let mut far = make_measurement(4, 500.0, 1.0, 0.1, 0.1);
+        far.root_dispersion = NtpDuration::from_seconds_f64(2.0);
+
+        let result = select_sources(&[good.clone(), unsynced, alarm, far]);
+        assert_eq!(result.system_peer, Some(good.id.clone()));
+        assert_eq!(result.truechimers, vec![good.id]);
+        assert_eq!(result.falsetickers.len(), 3);
+        assert!((result.system_offset.to_millis_f64() - 10.0).abs() < 0.01);
     }
 
     #[test]

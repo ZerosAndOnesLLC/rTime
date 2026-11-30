@@ -16,7 +16,8 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
 
 use rtime_core::source::{SourceId, SourceMeasurement};
-use rtime_core::timestamp::NtpTimestamp;
+use rtime_core::steps::StepLedger;
+use rtime_core::timestamp::{NtpDuration, NtpTimestamp};
 use rtime_metrics::instruments;
 use rtime_ntp::client::{self, ClientError};
 use rtime_ntp::kiss_code::KissCode;
@@ -73,6 +74,85 @@ const POLL_RESET_OFFSET_MS: f64 = 128.0;
 
 /// Floor of the stability threshold (ms) used for adaptive polling.
 const POLL_STABLE_FLOOR_MS: f64 = 1.0;
+
+/// Clock filter window (RFC 5905 §10: eight samples).
+const FILTER_SIZE: usize = 8;
+
+/// Frequency tolerance used to age filter samples (RFC 5905 PHI, 15 PPM).
+const PHI: f64 = 15e-6;
+
+/// Assumed local clock read precision (seconds) for the sample error budget.
+const LOCAL_PRECISION_SECS: f64 = 1e-6;
+
+/// One raw exchange kept in the clock filter, with the monotonic window it
+/// was taken in so the selection loop can reconcile it with clock steps.
+#[derive(Clone, Debug)]
+struct FilterSample {
+    started_at: Instant,
+    finished_at: Instant,
+    offset: NtpDuration,
+    delay: NtpDuration,
+    /// Sample error budget in seconds (precisions + PHI * round trip).
+    dispersion_secs: f64,
+    result: client::NtpResult,
+}
+
+/// Per-source RFC 5905 §10 style clock filter: keeps the last
+/// [`FILTER_SIZE`] samples and selects the one with the smallest
+/// synchronization distance (delay/2 + dispersion, the dispersion growing at
+/// PHI with the sample's age). This suppresses the "popcorn spikes" caused by
+/// a single delayed or asymmetric exchange.
+///
+/// The selected sample is forwarded with its own monotonic window, so
+/// selecting an older sample stays correct with respect to the step ledger.
+/// The window is cleared after every clock step so pre- and post-step offsets
+/// are never compared.
+#[derive(Default)]
+struct SampleFilter {
+    samples: VecDeque<FilterSample>,
+}
+
+impl SampleFilter {
+    fn clear(&mut self) {
+        self.samples.clear();
+    }
+
+    fn push(&mut self, sample: FilterSample) {
+        if self.samples.len() == FILTER_SIZE {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(sample);
+    }
+
+    fn distance(sample: &FilterSample, now: Instant) -> f64 {
+        let age = now
+            .saturating_duration_since(sample.finished_at)
+            .as_secs_f64();
+        sample.delay.abs().to_seconds_f64() / 2.0 + sample.dispersion_secs + PHI * age
+    }
+
+    /// The best sample and the filter jitter (seconds): the RMS of the
+    /// window's offsets relative to the best one.
+    fn best(&self, now: Instant) -> Option<(&FilterSample, f64)> {
+        let best = self
+            .samples
+            .iter()
+            .min_by(|a, b| Self::distance(a, now).total_cmp(&Self::distance(b, now)))?;
+        let n = self.samples.len();
+        let jitter = if n > 1 {
+            let best_offset = best.offset.to_seconds_f64();
+            let sum: f64 = self
+                .samples
+                .iter()
+                .map(|s| (s.offset.to_seconds_f64() - best_offset).powi(2))
+                .sum();
+            (sum / (n - 1) as f64).sqrt()
+        } else {
+            0.0
+        };
+        Some((best, jitter))
+    }
+}
 
 /// A configured source: a hostname or IP literal plus port.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,6 +287,7 @@ impl std::fmt::Display for QueryError {
 pub async fn run_ntp_client(
     address: String,
     measurement_tx: mpsc::Sender<StampedMeasurement>,
+    step_rx: watch::Receiver<StepLedger>,
     mut shutdown: watch::Receiver<bool>,
     metrics_enabled: bool,
     min_poll: i8,
@@ -224,8 +305,9 @@ pub async fn run_ntp_client(
 
     let mut client = SourceClient::new(spec);
     let mut attempts: u64 = 0;
-    let mut jitter_samples: VecDeque<f64> = VecDeque::new();
-    let mut last_offset_ms: Option<f64> = None;
+    let mut filter = SampleFilter::default();
+    let mut filter_addr: Option<SocketAddr> = None;
+    let mut filter_ledger_seq = step_rx.borrow().sequence();
     let mut stability: i32 = 0;
 
     loop {
@@ -254,12 +336,13 @@ pub async fn run_ntp_client(
                 Ok(result) => {
                     client.record_success();
                     let finished_at = Instant::now();
-                    let offset_ms = result.offset.to_millis_f64();
-                    let delay_ms = result.delay.to_millis_f64();
 
                     debug!(
                         "NTP response from {}: offset={:+.3}ms delay={:.3}ms stratum={}",
-                        server_addr, offset_ms, delay_ms, result.stratum,
+                        server_addr,
+                        result.offset.to_millis_f64(),
+                        result.delay.to_millis_f64(),
+                        result.stratum,
                     );
 
                     if metrics_enabled {
@@ -274,22 +357,42 @@ pub async fn run_ntp_client(
                         );
                     }
 
-                    // Jitter: RMS of successive offset differences, in seconds.
-                    let jitter_ms = if let Some(prev) = last_offset_ms {
-                        let diff = offset_ms - prev;
-                        jitter_samples.push_back(diff * diff);
-                        if jitter_samples.len() > 8 {
-                            jitter_samples.pop_front();
-                        }
-                        let sum: f64 = jitter_samples.iter().sum();
-                        (sum / jitter_samples.len() as f64).sqrt()
-                    } else {
-                        0.0
+                    // A different server or a clock step invalidates the
+                    // filter window.
+                    let ledger_seq = step_rx.borrow().sequence();
+                    if filter_addr != Some(server_addr) || ledger_seq != filter_ledger_seq {
+                        filter.clear();
+                        filter_addr = Some(server_addr);
+                        filter_ledger_seq = ledger_seq;
+                    }
+
+                    // Sample error budget: server + local precision plus the
+                    // frequency tolerance over the round trip (RFC 5905 §8).
+                    // Root dispersion is accounted separately, so it must not
+                    // be folded in here.
+                    let dispersion_secs = 2f64.powi(i32::from(result.precision))
+                        + LOCAL_PRECISION_SECS
+                        + PHI * result.delay.abs().to_seconds_f64();
+                    filter.push(FilterSample {
+                        started_at,
+                        finished_at,
+                        offset: result.offset,
+                        delay: result.delay,
+                        dispersion_secs,
+                        result,
+                    });
+                    let now = Instant::now();
+                    let Some((best, jitter_secs)) = filter.best(now) else {
+                        continue;
                     };
-                    last_offset_ms = Some(offset_ms);
 
                     if !in_burst {
-                        adapt_poll(&mut poll, &mut stability, offset_ms, jitter_ms);
+                        adapt_poll(
+                            &mut poll,
+                            &mut stability,
+                            best.offset.to_millis_f64(),
+                            jitter_secs * 1000.0,
+                        );
                     }
                     let interval_secs = if in_burst {
                         INITIAL_BURST_INTERVAL_SECS
@@ -297,29 +400,40 @@ pub async fn run_ntp_client(
                         poll.interval_secs()
                     };
 
+                    let age = now.saturating_duration_since(best.finished_at);
                     let measurement = SourceMeasurement {
                         id: SourceId::Ntp {
                             address: server_addr,
-                            reference_id: result.reference_id,
+                            reference_id: best.result.reference_id,
                         },
-                        offset: result.offset,
-                        delay: result.delay,
-                        dispersion: result.root_dispersion,
-                        jitter: jitter_ms / 1000.0,
-                        stratum: result.stratum,
-                        leap_indicator: result.leap_indicator,
-                        root_delay: result.root_delay,
-                        root_dispersion: result.root_dispersion,
+                        offset: best.offset,
+                        delay: best.delay,
+                        dispersion: NtpDuration::from_seconds_f64(
+                            best.dispersion_secs + PHI * age.as_secs_f64(),
+                        ),
+                        jitter: jitter_secs,
+                        stratum: best.result.stratum,
+                        // Leap warnings must be current, not from the
+                        // (possibly older) best sample.
+                        leap_indicator: filter
+                            .samples
+                            .back()
+                            .map_or(best.result.leap_indicator, |s| s.result.leap_indicator),
+                        root_delay: best.result.root_delay,
+                        root_dispersion: best.result.root_dispersion,
                         time: NtpTimestamp::now(),
                     };
+                    let ttl = Duration::from_secs(
+                        poll.interval_secs()
+                            .max(INITIAL_BURST_INTERVAL_SECS)
+                            .saturating_mul(u64::from(MEASUREMENT_TTL_POLLS)),
+                    );
                     let stamped = StampedMeasurement {
-                        started_at,
-                        finished_at,
-                        valid_for: Some(Duration::from_secs(
-                            poll.interval_secs()
-                                .max(INITIAL_BURST_INTERVAL_SECS)
-                                .saturating_mul(u64::from(MEASUREMENT_TTL_POLLS)),
-                        )),
+                        started_at: best.started_at,
+                        finished_at: best.finished_at,
+                        // Validity counts from now, not from when the (possibly
+                        // older) best sample was taken.
+                        valid_for: Some(age + ttl),
                         measurement,
                     };
 
@@ -675,6 +789,62 @@ mod tests {
         assert!(parse_source_spec("").is_err());
         assert!(parse_source_spec("host:notaport").is_err());
         assert!(parse_source_spec(":123").is_err());
+    }
+
+    fn sample(offset_ms: i64, delay_ms: i64, finished_at: Instant) -> FilterSample {
+        FilterSample {
+            started_at: finished_at,
+            finished_at,
+            offset: NtpDuration::from_millis(offset_ms),
+            delay: NtpDuration::from_millis(delay_ms),
+            dispersion_secs: 1e-6,
+            result: client::NtpResult {
+                offset: NtpDuration::from_millis(offset_ms),
+                delay: NtpDuration::from_millis(delay_ms),
+                stratum: 2,
+                leap_indicator: LeapIndicator::NoWarning,
+                root_delay: NtpDuration::ZERO,
+                root_dispersion: NtpDuration::ZERO,
+                reference_id: 0,
+                precision: -20,
+            },
+        }
+    }
+
+    #[test]
+    fn filter_rejects_popcorn_spike() {
+        let now = Instant::now();
+        let mut f = SampleFilter::default();
+        f.push(sample(1, 10, now));
+        f.push(sample(2, 11, now));
+        // A delayed, asymmetric exchange: big offset, big delay.
+        f.push(sample(80, 170, now));
+        let (best, jitter) = f.best(now).unwrap();
+        assert_eq!(best.offset, NtpDuration::from_millis(1));
+        assert!(jitter > 0.0);
+    }
+
+    #[test]
+    fn filter_prefers_fresh_samples_as_they_age() {
+        let now = Instant::now();
+        let mut f = SampleFilter::default();
+        // Old sample with slightly lower delay vs a fresh one: after a day the
+        // PHI growth (1.3 s) dominates and the fresh sample wins.
+        f.push(sample(5, 10, now));
+        f.push(sample(6, 12, now + Duration::from_secs(86_400)));
+        let later = now + Duration::from_secs(86_400);
+        let (best, _) = f.best(later).unwrap();
+        assert_eq!(best.offset, NtpDuration::from_millis(6));
+    }
+
+    #[test]
+    fn filter_window_is_bounded() {
+        let now = Instant::now();
+        let mut f = SampleFilter::default();
+        for i in 0..20 {
+            f.push(sample(i, 10, now));
+        }
+        assert_eq!(f.samples.len(), FILTER_SIZE);
     }
 
     #[test]

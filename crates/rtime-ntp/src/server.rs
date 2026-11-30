@@ -3,8 +3,15 @@ use rtime_core::timestamp::NtpTimestamp;
 
 use crate::packet::{NTP_VERSION, NtpMode, NtpPacket};
 
+/// Frequency tolerance used to age root dispersion (RFC 5905 PHI, 15 PPM).
+pub const PHI: f64 = 15e-6;
+
+/// Root dispersion advertised while unsynchronized: MAXDISP (16 s) in NTP
+/// short format.
+pub const UNSYNC_ROOT_DISPERSION: u32 = 16 << 16;
+
 /// Server-side state used to populate response fields.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ServerState {
     pub stratum: u8,
     pub reference_id: u32,
@@ -22,10 +29,29 @@ impl Default for ServerState {
             reference_id: 0,
             reference_ts: NtpTimestamp::ZERO,
             root_delay: 0,
-            root_dispersion: 0,
+            root_dispersion: UNSYNC_ROOT_DISPERSION,
             leap_indicator: LeapIndicator::AlarmUnsynchronized,
             precision: -20,
         }
+    }
+}
+
+impl ServerState {
+    /// Root dispersion to advertise at `now`: the stored value grown by PHI
+    /// for every second since the last update (RFC 5905 §9), so clients see
+    /// the error bound widen while we free-run between updates.
+    pub fn aged_root_dispersion(&self, now: NtpTimestamp) -> u32 {
+        if self.stratum >= 16 || self.reference_ts == NtpTimestamp::ZERO {
+            return self.root_dispersion;
+        }
+        let age_secs = now.seconds().wrapping_sub(self.reference_ts.seconds());
+        // A reference time in the "future" (clock stepped back) adds nothing.
+        if age_secs > i32::MAX as u32 {
+            return self.root_dispersion;
+        }
+        let growth = (f64::from(age_secs) * PHI * 65536.0) as u64;
+        let total = u64::from(self.root_dispersion).saturating_add(growth);
+        u32::try_from(total).unwrap_or(u32::MAX)
     }
 }
 
@@ -87,7 +113,7 @@ pub fn build_response(
         poll: request.poll,
         precision: server_state.precision,
         root_delay: server_state.root_delay,
-        root_dispersion: server_state.root_dispersion,
+        root_dispersion: server_state.aged_root_dispersion(receive_ts),
         reference_id: server_state.reference_id,
         reference_ts: server_state.reference_ts,
         origin_ts: request.transmit_ts,
@@ -100,6 +126,37 @@ pub fn build_response(
 mod tests {
     use super::*;
     use crate::client;
+
+    #[test]
+    fn default_state_advertises_max_dispersion() {
+        let s = ServerState::default();
+        assert_eq!(s.stratum, 16);
+        assert_eq!(s.root_dispersion, UNSYNC_ROOT_DISPERSION);
+        assert_eq!(
+            s.aged_root_dispersion(NtpTimestamp::new(5000, 0)),
+            UNSYNC_ROOT_DISPERSION
+        );
+    }
+
+    #[test]
+    fn root_dispersion_ages_with_time() {
+        let s = ServerState {
+            stratum: 2,
+            reference_id: 0,
+            reference_ts: NtpTimestamp::new(1_000, 0),
+            root_delay: 0,
+            root_dispersion: 0x0000_0100,
+            leap_indicator: LeapIndicator::NoWarning,
+            precision: -20,
+        };
+        assert_eq!(s.aged_root_dispersion(NtpTimestamp::new(1_000, 0)), 0x100);
+        // One day later: + 86400 * 15e-6 s = 1.296 s.
+        let aged = s.aged_root_dispersion(NtpTimestamp::new(1_000 + 86_400, 0));
+        let secs = f64::from(aged) / 65536.0;
+        assert!((secs - 1.296).abs() < 0.01, "aged dispersion {secs}");
+        // Clock stepped backwards: no growth, no wrap.
+        assert_eq!(s.aged_root_dispersion(NtpTimestamp::new(900, 0)), 0x100);
+    }
 
     fn test_server_state() -> ServerState {
         ServerState {

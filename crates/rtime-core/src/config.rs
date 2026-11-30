@@ -53,6 +53,16 @@ pub struct ClockConfig {
     /// `0` disables the restart and just keeps logging. Default: 8.
     #[serde(default = "default_panic_restart_after")]
     pub panic_restart_after: u32,
+    /// Number of agreeing sources (truechimers) required before the first
+    /// clock correction is made, so one unauthenticated reply cannot decide
+    /// the initial (unbounded) step. Capped at the number of configured
+    /// sources; after `initial_sync_wait_secs` fewer are accepted.
+    #[serde(default = "default_min_sources")]
+    pub min_sources: u32,
+    /// How long to wait for `min_sources` agreeing sources before the first
+    /// correction proceeds with fewer.
+    #[serde(default = "default_initial_sync_wait_secs")]
+    pub initial_sync_wait_secs: u64,
     #[serde(default = "default_clock_interface")]
     pub interface: String,
 }
@@ -65,6 +75,8 @@ impl Default for ClockConfig {
             panic_threshold_ms: default_panic_threshold_ms(),
             allow_initial_step: true,
             panic_restart_after: default_panic_restart_after(),
+            min_sources: default_min_sources(),
+            initial_sync_wait_secs: default_initial_sync_wait_secs(),
             interface: default_clock_interface(),
         }
     }
@@ -72,6 +84,14 @@ impl Default for ClockConfig {
 
 fn default_panic_restart_after() -> u32 {
     8
+}
+
+fn default_min_sources() -> u32 {
+    2
+}
+
+fn default_initial_sync_wait_secs() -> u64 {
+    60
 }
 
 fn default_true() -> bool {
@@ -298,6 +318,12 @@ impl RtimeConfig {
         }
 
         // Rate limiting values
+        if self.clock.min_sources == 0 {
+            return Err(ConfigError::InvalidValue(
+                "clock.min_sources must be at least 1".into(),
+            ));
+        }
+
         if !self.ntp.rate_limit.is_finite() || self.ntp.rate_limit <= 0.0 {
             return Err(ConfigError::InvalidValue(
                 "ntp.rate_limit must be a positive finite number".into(),
