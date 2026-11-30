@@ -154,6 +154,46 @@ impl SampleFilter {
     }
 }
 
+/// Timing parameters of a client task. Production uses
+/// [`ClientTimings::PRODUCTION`]; tests scale everything down so the real
+/// loop can be exercised in milliseconds.
+#[derive(Debug, Clone, Copy)]
+struct ClientTimings {
+    /// Length of one poll "second": poll interval = 2^exponent * unit.
+    unit: Duration,
+    burst_interval: Duration,
+    recv_timeout: Duration,
+    resolve_backoff_initial: Duration,
+    resolve_backoff_max: Duration,
+    kod_deny_holdoff: Duration,
+}
+
+impl ClientTimings {
+    const PRODUCTION: Self = Self {
+        unit: Duration::from_secs(1),
+        burst_interval: Duration::from_secs(INITIAL_BURST_INTERVAL_SECS),
+        recv_timeout: Duration::from_secs(RECV_TIMEOUT_SECS),
+        resolve_backoff_initial: RESOLVE_BACKOFF_INITIAL,
+        resolve_backoff_max: RESOLVE_BACKOFF_MAX,
+        kod_deny_holdoff: KOD_DENY_HOLDOFF,
+    };
+
+    /// The current poll interval as a duration.
+    fn poll(&self, poll: &PollInterval) -> Duration {
+        self.unit
+            .saturating_mul(u32::try_from(poll.interval_secs()).unwrap_or(u32::MAX))
+    }
+
+    /// Delay before the next attempt after a failed poll.
+    fn after_failure(&self, in_burst: bool, poll: &PollInterval) -> Duration {
+        if in_burst {
+            self.burst_interval
+        } else {
+            self.poll(poll)
+        }
+    }
+}
+
 /// A configured source: a hostname or IP literal plus port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceSpec {
@@ -292,6 +332,30 @@ pub async fn run_ntp_client(
     address: String,
     measurement_tx: mpsc::Sender<StampedMeasurement>,
     step_rx: watch::Receiver<StepLedger>,
+    shutdown: watch::Receiver<bool>,
+    metrics_enabled: bool,
+    min_poll: i8,
+    max_poll: i8,
+) -> Result<()> {
+    run_client(
+        ClientTimings::PRODUCTION,
+        address,
+        measurement_tx,
+        step_rx,
+        shutdown,
+        metrics_enabled,
+        min_poll,
+        max_poll,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_client(
+    timings: ClientTimings,
+    address: String,
+    measurement_tx: mpsc::Sender<StampedMeasurement>,
+    step_rx: watch::Receiver<StepLedger>,
     mut shutdown: watch::Receiver<bool>,
     metrics_enabled: bool,
     min_poll: i8,
@@ -307,7 +371,7 @@ pub async fn run_ntp_client(
         1u64 << (poll.max_exponent() as u32),
     );
 
-    let mut client = SourceClient::new(spec);
+    let mut client = SourceClient::new(spec, timings);
     let mut attempts: u64 = 0;
     let mut filter = SampleFilter::default();
     let mut filter_addr: Option<SocketAddr> = None;
@@ -331,7 +395,7 @@ pub async fn run_ntp_client(
             // Bracket the exchange on the monotonic clock so the selection
             // loop can tell whether a clock step landed inside it.
             let started_at = Instant::now();
-            let outcome = query_server(socket).await;
+            let outcome = query_server(socket, timings.recv_timeout).await;
             if metrics_enabled {
                 instruments::increment_ntp_packets_sent();
             }
@@ -398,10 +462,10 @@ pub async fn run_ntp_client(
                             jitter_secs * 1000.0,
                         );
                     }
-                    let interval_secs = if in_burst {
-                        INITIAL_BURST_INTERVAL_SECS
+                    let interval = if in_burst {
+                        timings.burst_interval
                     } else {
-                        poll.interval_secs()
+                        timings.poll(&poll)
                     };
 
                     let age = now.saturating_duration_since(best.finished_at);
@@ -427,11 +491,10 @@ pub async fn run_ntp_client(
                         root_dispersion: best.result.root_dispersion,
                         time: NtpTimestamp::now(),
                     };
-                    let ttl = Duration::from_secs(
-                        poll.interval_secs()
-                            .max(INITIAL_BURST_INTERVAL_SECS)
-                            .saturating_mul(u64::from(MEASUREMENT_TTL_POLLS)),
-                    );
+                    let ttl = timings
+                        .poll(&poll)
+                        .max(timings.burst_interval)
+                        .saturating_mul(MEASUREMENT_TTL_POLLS);
                     let stamped = StampedMeasurement {
                         started_at: best.started_at,
                         finished_at: best.finished_at,
@@ -446,7 +509,7 @@ pub async fn run_ntp_client(
                         break;
                     }
 
-                    Duration::from_secs(interval_secs)
+                    interval
                 }
                 Err(QueryError::Kod(code)) => {
                     if metrics_enabled {
@@ -461,7 +524,7 @@ pub async fn run_ntp_client(
                                 server_addr,
                                 poll.interval_secs()
                             );
-                            Duration::from_secs(poll.interval_secs())
+                            timings.poll(&poll)
                         }
                         KissCode::Deny | KissCode::Rstr => {
                             error!(
@@ -469,10 +532,10 @@ pub async fn run_ntp_client(
                                  server for {}s",
                                 server_addr,
                                 code,
-                                KOD_DENY_HOLDOFF.as_secs()
+                                timings.kod_deny_holdoff.as_secs()
                             );
                             client.rotate();
-                            KOD_DENY_HOLDOFF
+                            timings.kod_deny_holdoff
                         }
                         other => {
                             debug!(
@@ -481,7 +544,7 @@ pub async fn run_ntp_client(
                             );
                             client.record_failure();
                             poll.increase();
-                            failure_interval(in_burst, &poll)
+                            timings.after_failure(in_burst, &poll)
                         }
                     }
                 }
@@ -504,7 +567,7 @@ pub async fn run_ntp_client(
                         // Exponential backoff towards max_poll.
                         poll.increase();
                     }
-                    failure_interval(in_burst, &poll)
+                    timings.after_failure(in_burst, &poll)
                 }
             }
         };
@@ -522,14 +585,6 @@ pub async fn run_ntp_client(
     }
 
     Ok(())
-}
-
-fn failure_interval(in_burst: bool, poll: &PollInterval) -> Duration {
-    if in_burst {
-        Duration::from_secs(INITIAL_BURST_INTERVAL_SECS)
-    } else {
-        Duration::from_secs(poll.interval_secs())
-    }
 }
 
 /// Adaptive polling with hysteresis (in the spirit of RFC 5905's poll-adjust
@@ -566,18 +621,20 @@ struct SourceClient {
     resolved_at: Option<Instant>,
     resolve_backoff: Duration,
     consecutive_failures: u32,
+    timings: ClientTimings,
 }
 
 impl SourceClient {
-    fn new(spec: SourceSpec) -> Self {
+    fn new(spec: SourceSpec, timings: ClientTimings) -> Self {
         Self {
             spec,
             addrs: Vec::new(),
             index: 0,
             socket: None,
             resolved_at: None,
-            resolve_backoff: RESOLVE_BACKOFF_INITIAL,
+            resolve_backoff: timings.resolve_backoff_initial,
             consecutive_failures: 0,
+            timings,
         }
     }
 
@@ -620,7 +677,7 @@ impl SourceClient {
                     self.addrs = addrs;
                     self.index = 0;
                     self.resolved_at = Some(Instant::now());
-                    self.resolve_backoff = RESOLVE_BACKOFF_INITIAL;
+                    self.resolve_backoff = self.timings.resolve_backoff_initial;
                 }
                 Err(e) => {
                     let delay = self.resolve_backoff;
@@ -630,7 +687,7 @@ impl SourceClient {
                         e,
                         delay.as_secs()
                     );
-                    self.resolve_backoff = (delay * 2).min(RESOLVE_BACKOFF_MAX);
+                    self.resolve_backoff = (delay * 2).min(self.timings.resolve_backoff_max);
                     return Err(delay);
                 }
             }
@@ -660,13 +717,13 @@ impl SourceClient {
             self.spec.host,
             delay.as_secs()
         );
-        self.resolve_backoff = (delay * 2).min(RESOLVE_BACKOFF_MAX);
+        self.resolve_backoff = (delay * 2).min(self.timings.resolve_backoff_max);
         Err(delay)
     }
 
     fn record_success(&mut self) {
         self.consecutive_failures = 0;
-        self.resolve_backoff = RESOLVE_BACKOFF_INITIAL;
+        self.resolve_backoff = self.timings.resolve_backoff_initial;
     }
 
     /// Count a failed poll. After [`FAILURES_BEFORE_ROTATE`] in a row the next
@@ -696,7 +753,10 @@ impl SourceClient {
 /// reply that does not echo this poll's random cookie is discarded while we
 /// keep waiting until the deadline, so one late or stray packet cannot fail
 /// this poll (or every poll after it).
-async fn query_server(socket: &UdpSocket) -> std::result::Result<client::NtpResult, QueryError> {
+async fn query_server(
+    socket: &UdpSocket,
+    recv_timeout: Duration,
+) -> std::result::Result<client::NtpResult, QueryError> {
     let mut buf = [0u8; 512];
 
     // Drain anything still queued from a previous (timed-out) poll.
@@ -707,7 +767,7 @@ async fn query_server(socket: &UdpSocket) -> std::result::Result<client::NtpResu
     let cookie = NtpTimestamp::from_raw(rand::random::<u64>());
     let request = client::build_request(cookie).serialize();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(RECV_TIMEOUT_SECS);
+    let deadline = tokio::time::Instant::now() + recv_timeout;
     let t1 = NtpTimestamp::now();
     socket
         .send(&request)
@@ -899,6 +959,262 @@ mod tests {
         .serialize()
     }
 
+    // ── the real client loop against a scripted loopback server ─────────
+
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Normal,
+        Silent,
+        Kod(&'static [u8; 4]),
+    }
+
+    struct Scripted {
+        addr: SocketAddr,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<Instant>>>,
+    }
+
+    /// A UDP server answering request `n` according to `script(n)`.
+    async fn scripted(script: fn(usize) -> Reply) -> Scripted {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&requests);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let Ok((len, from)) = server.recv_from(&mut buf).await else {
+                    return;
+                };
+                let n = {
+                    let mut log = log.lock().unwrap();
+                    log.push(Instant::now());
+                    log.len() - 1
+                };
+                let request = NtpPacket::parse(&buf[..len]).unwrap();
+                let reply = match script(n) {
+                    Reply::Silent => continue,
+                    Reply::Normal => reply_for(&request, request.transmit_ts),
+                    Reply::Kod(code) => {
+                        let mut kod =
+                            NtpPacket::parse(&reply_for(&request, request.transmit_ts)).unwrap();
+                        kod.stratum = 0;
+                        kod.leap_indicator = LeapIndicator::AlarmUnsynchronized;
+                        kod.reference_id = u32::from_be_bytes(*code);
+                        kod.serialize()
+                    }
+                };
+                let _ = server.send_to(&reply, from).await;
+            }
+        });
+        Scripted { addr, requests }
+    }
+
+    impl Scripted {
+        fn gaps_ms(&self) -> Vec<u128> {
+            let r = self.requests.lock().unwrap();
+            r.windows(2)
+                .map(|w| w[1].duration_since(w[0]).as_millis())
+                .collect()
+        }
+        fn count(&self) -> usize {
+            self.requests.lock().unwrap().len()
+        }
+    }
+
+    /// Production behaviour scaled down: one poll "second" is 1 ms.
+    const FAST: ClientTimings = ClientTimings {
+        unit: Duration::from_millis(1),
+        burst_interval: Duration::from_millis(5),
+        recv_timeout: Duration::from_millis(20),
+        resolve_backoff_initial: Duration::from_millis(5),
+        resolve_backoff_max: Duration::from_millis(50),
+        kod_deny_holdoff: Duration::from_millis(300),
+    };
+
+    struct Running {
+        rx: mpsc::Receiver<StampedMeasurement>,
+        shutdown: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<Result<()>>,
+        _step_tx: watch::Sender<StepLedger>,
+    }
+
+    fn run(addr: SocketAddr, min_poll: i8, max_poll: i8) -> Running {
+        let (tx, rx) = mpsc::channel(256);
+        let (step_tx, step_rx) = watch::channel(StepLedger::new());
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(run_client(
+            FAST,
+            addr.to_string(),
+            tx,
+            step_rx,
+            shutdown_rx,
+            false,
+            min_poll,
+            max_poll,
+        ));
+        Running {
+            rx,
+            shutdown,
+            task,
+            _step_tx: step_tx,
+        }
+    }
+
+    impl Running {
+        async fn stop(self) {
+            let _ = self.shutdown.send(true);
+            tokio::time::timeout(Duration::from_millis(500), self.task)
+                .await
+                .expect("client did not stop promptly")
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn loop_delivers_measurements_and_lengthens_poll_when_stable() {
+        let srv = scripted(|_| Reply::Normal).await;
+        let mut c = run(srv.addr, 2, 6);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        let mut got = Vec::new();
+        while let Ok(m) = c.rx.try_recv() {
+            got.push(m);
+        }
+        assert!(got.len() >= 6, "measurements: {}", got.len());
+        for m in &got {
+            assert!(
+                matches!(m.measurement.id, SourceId::Ntp { address, .. } if address == srv.addr)
+            );
+            assert!(m.measurement.offset.to_millis_f64().abs() < 50.0);
+            assert!(m.valid_for.is_some());
+        }
+        let gaps = srv.gaps_ms();
+        assert!(gaps[..3].iter().all(|g| *g < 30), "burst gaps {gaps:?}");
+        assert!(
+            *gaps.iter().max().unwrap() >= 30,
+            "stable source must lengthen its poll beyond min_poll (4 ms): {gaps:?}"
+        );
+        c.stop().await;
+    }
+
+    #[tokio::test]
+    async fn loop_backs_off_to_max_poll_when_server_is_silent() {
+        let srv = scripted(|_| Reply::Silent).await;
+        let mut c = run(srv.addr, 2, 6);
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(
+            c.rx.try_recv().is_err(),
+            "no measurements from a silent server"
+        );
+
+        let gaps = srv.gaps_ms();
+        // Burst attempts, then timeout (20 ms) + an interval doubling from
+        // 8 ms up to max_poll (64 ms) -- never back to the 8 s burst forever.
+        assert!(srv.count() < 20, "too many attempts: {}", srv.count());
+        let last = *gaps.last().unwrap();
+        assert!((75..=120).contains(&last), "capped at max_poll: {gaps:?}");
+        assert!(gaps[4] < last, "backoff grows: {gaps:?}");
+        c.stop().await;
+    }
+
+    #[tokio::test]
+    async fn loop_kod_rate_raises_poll_to_at_least_64_units() {
+        let srv = scripted(|n| {
+            if n == 0 {
+                Reply::Kod(b"RATE")
+            } else {
+                Reply::Normal
+            }
+        })
+        .await;
+        let c = run(srv.addr, 2, 10);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let gaps = srv.gaps_ms();
+        assert!(
+            !gaps.is_empty(),
+            "client should resume after the RATE back-off"
+        );
+        assert!(
+            gaps[0] >= 60,
+            "RATE must lengthen the poll to >= 2^6: {gaps:?}"
+        );
+        c.stop().await;
+    }
+
+    #[tokio::test]
+    async fn loop_kod_deny_suspends_polling_then_resumes() {
+        let srv = scripted(|n| {
+            if n == 0 {
+                Reply::Kod(b"DENY")
+            } else {
+                Reply::Normal
+            }
+        })
+        .await;
+        let mut c = run(srv.addr, 2, 6);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(srv.count(), 1, "no polling during the DENY hold-off");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(srv.count() >= 2, "polling resumes after the hold-off");
+        assert!(srv.gaps_ms()[0] >= 280);
+        assert!(c.rx.recv().await.is_some());
+        c.stop().await;
+    }
+
+    #[tokio::test]
+    async fn loop_stops_promptly_during_a_long_wait() {
+        let srv = scripted(|_| Reply::Kod(b"DENY")).await;
+        let c = run(srv.addr, 2, 6);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // In the 300 ms hold-off now; shutdown must not wait for it.
+        let started = Instant::now();
+        c.stop().await;
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn rotates_to_the_next_address_after_repeated_failures() {
+        let live = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (live_addr, dead_addr) = (live.local_addr().unwrap(), dead.local_addr().unwrap());
+
+        let mut client = SourceClient::new(parse_source_spec("example.invalid").unwrap(), FAST);
+        client.addrs = vec![dead_addr, live_addr];
+        client.resolved_at = Some(Instant::now());
+        client.ensure_connected().await.unwrap();
+        assert_eq!(client.current().unwrap().0, dead_addr);
+
+        for _ in 0..FAILURES_BEFORE_ROTATE - 1 {
+            client.record_failure();
+            assert_eq!(client.current().unwrap().0, dead_addr);
+        }
+        client.record_failure();
+        assert!(
+            client.current().is_none(),
+            "rotated away from the failing address"
+        );
+        client.ensure_connected().await.unwrap();
+        assert_eq!(client.current().unwrap().0, live_addr);
+
+        // A success resets the failure count.
+        client.record_failure();
+        client.record_success();
+        client.record_failure();
+        client.record_failure();
+        assert_eq!(client.current().unwrap().0, live_addr);
+    }
+
+    #[test]
+    fn production_timings_are_unchanged() {
+        let t = ClientTimings::PRODUCTION;
+        assert_eq!(t.burst_interval, Duration::from_secs(8));
+        assert_eq!(t.recv_timeout, Duration::from_secs(5));
+        assert_eq!(t.kod_deny_holdoff, Duration::from_secs(6 * 3600));
+        let poll = PollInterval::with_bounds(6, 10);
+        assert_eq!(t.poll(&poll), Duration::from_secs(64));
+    }
+
     /// Regression: a stale reply queued ahead of the real one (the
     /// "off-by-one datagram" failure) must not fail the poll.
     #[tokio::test]
@@ -921,7 +1237,7 @@ mod tests {
             server.send_to(&good, from).await.unwrap();
         });
 
-        let result = query_server(&client_socket).await;
+        let result = query_server(&client_socket, Duration::from_secs(5)).await;
         server_task.await.unwrap();
         assert!(result.is_ok(), "poll must succeed: {:?}", result.err());
     }
@@ -948,7 +1264,7 @@ mod tests {
                 .unwrap();
         });
 
-        let result = query_server(&client_socket).await;
+        let result = query_server(&client_socket, Duration::from_secs(5)).await;
         server_task.await.unwrap();
         assert!(result.is_ok());
     }
@@ -972,7 +1288,9 @@ mod tests {
             skew
         });
 
-        query_server(&client_socket).await.unwrap();
+        query_server(&client_socket, Duration::from_secs(5))
+            .await
+            .unwrap();
         let skew = server_task.await.unwrap();
         // A random 64-bit cookie lands within a minute of "now" with
         // negligible probability.
@@ -995,7 +1313,7 @@ mod tests {
             server.send_to(&kod.serialize(), from).await.unwrap();
         });
 
-        let result = query_server(&client_socket).await;
+        let result = query_server(&client_socket, Duration::from_secs(5)).await;
         server_task.await.unwrap();
         assert!(matches!(result, Err(QueryError::Kod(KissCode::Rate))));
     }

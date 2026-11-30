@@ -167,6 +167,21 @@ All notable changes to this project are documented here. The format is based on
 - Decrypted cookie plaintext (session keys) and rotated-out master keys are
   zeroized.
 
+### Tests
+
+- The daemon's async loops are now tested end to end: the selection loop
+  (initial-sync gate, holdover on expiry and on lost majority, unfit
+  sources, leap vote, step ledger), the NTP client loop against a scripted
+  loopback server (burst, adaptive poll, back-off to `max_poll`, KoD RATE
+  and DENY, address rotation, prompt shutdown), the discipline loop with
+  `MockClock` (step + ledger, stale ledger, slew, read-only, panic exit,
+  leap arming), the NTP server loop over loopback (state, junk, KoD RATE,
+  lock not held, bind failure), the management API (auth) and metrics
+  endpoints, and every `validate()` rejection branch.
+- `MockClock` records steps and the armed leap second;
+  `MetricsExporter::with_handle` / `router` allow serving without a global
+  recorder.
+
 ### Added
 
 - rtime-net: `udp::bind_udp` (UDP bind with kernel buffer sizes).
