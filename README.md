@@ -1,5 +1,7 @@
 # rTime
 
+[![Discord](https://img.shields.io/badge/chat-Discord-5865F2?logo=discord&logoColor=white)](https://discord.gg/VXCQvUSk4Q)
+
 A high-performance NTP/PTP time synchronization service written in Rust. rTime implements NTPv4 (RFC 5905), PTP (IEEE 1588), clock discipline, and Prometheus metrics -- all in a single, lightweight binary.
 
 ## Features
@@ -228,6 +230,12 @@ blocks are published as reusable library crates:
 - **Security** (`.github/workflows/security.yml`) runs [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) on every PR, daily, and on demand. It fails on RustSec advisories (vulnerable, unmaintained, unsound or yanked crates), non-permissive licenses, wildcard version requirements, and crates from anywhere but crates.io. Policy lives in `deny.toml`; run it locally with `cargo deny check`.
 - **Merges to `main`** don't re-run CI; the PR checks already covered the change.
 - **Releases** are cut with `gh release create v<version> --generate-notes`. This repo has no release build workflow, so a release triggers no CI.
+
+## Community
+
+Questions, ideas, or want to show what you're running rTime on? Join the
+[Zeros and Ones Discord](https://discord.gg/VXCQvUSk4Q). Ask in the #help forum, or chat in #general.
+Bugs and feature requests go in [GitHub issues](https://github.com/ZerosAndOnesLLC/rTime/issues). Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
