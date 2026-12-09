@@ -64,7 +64,7 @@ sha2 = "0.11"
 # HTTP / Metrics
 axum = "0.8"
 metrics = "0.24"
-metrics-exporter-prometheus = { version = "0.18", default-features = false }
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 
 [package]
 name = "rtimed"
